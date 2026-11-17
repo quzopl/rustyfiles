@@ -818,6 +818,18 @@ impl FolderView {
         let in_archive = crate::archive_view::split(dir).is_some() && !dir.is_dir();
         if !in_archive {
             v.push(Item::action(t!("Kısayol yapıştır"), icon(L::ClipboardPaste), act(me, |v, w, cx| v.paste_shortcuts(w, cx))).enabled(rf_win::clipboard::has_files()));
+            if rf_win::clipboard::has_files() {
+                use rf_win::links::LinkKind;
+                v.push(Item::sub(
+                    t!("Bağlantı olarak yapıştır"),
+                    icon(L::Link),
+                    vec![
+                        Item::action(t!("Sembolik bağlantı"), icon(L::Link), act(me, |v, w, cx| v.paste_links(LinkKind::Symbolic, w, cx))),
+                        Item::action(t!("Sabit bağlantı (dosyalar)"), icon(L::Link), act(me, |v, w, cx| v.paste_links(LinkKind::Hard, w, cx))),
+                        Item::action(t!("Bağlantı noktası (klasörler)"), icon(L::Link), act(me, |v, w, cx| v.paste_links(LinkKind::Junction, w, cx))),
+                    ],
+                ));
+            }
         }
         // HyperDownload installed: a link downloaded into this folder (it was only in the command palette)
         if !in_archive && !rf_win::ftp::is_ftp(dir) && crate::addons::installed(crate::hyperdownload::ID).is_some() {
