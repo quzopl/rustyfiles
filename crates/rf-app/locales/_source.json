@@ -18775,5 +18775,11 @@
   "key": "Bu klasörün dosya sistemi bu tür bağlantıyı desteklemiyor.",
   "tr": "Bu klasörün dosya sistemi bu tür bağlantıyı desteklemiyor.",
   "en": "This folder's file system doesn't support this kind of link."
+ },
+ {
+  "id": "4f28c954",
+  "key": "Sürücü",
+  "tr": "Sürücü",
+  "en": "Drive"
  }
 ]

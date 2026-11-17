@@ -752,7 +752,7 @@ impl FolderView {
             items: Sub::Pending { key: "more", fallback: None },
             click: None,
         });
-        if explorer_theme && mp.properties {
+        if !explorer_theme || mp.properties {
             v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)));
         }
         let mut quick = self.quick_clipboard(me, true);
@@ -876,6 +876,7 @@ impl FolderView {
             v.push(Item::sub("Git", icon(L::GitBranch), git_items));
         }
         v.push(Item::Separator);
+        v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.folder_properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)));
         v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         own_access_keys(&mut v);
         Menu { quick: self.quick_clipboard(me, false), items: v }

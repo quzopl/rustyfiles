@@ -3092,5 +3092,6 @@
  "1101dd3a": "Link twardy można utworzyć tylko do pliku. Dla folderów użyj punktu połączenia.",
  "a489214d": "Punkt połączenia można utworzyć tylko do folderu. Dla plików użyj linku twardego lub symbolicznego.",
  "d397d9e3": "Punkt połączenia może wskazywać tylko folder na dysku lokalnym.",
- "83d4939a": "System plików tego folderu nie obsługuje tego rodzaju linku."
+ "83d4939a": "System plików tego folderu nie obsługuje tego rodzaju linku.",
+ "4f28c954": "Dysk"
 }

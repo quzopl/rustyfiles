@@ -3105,4 +3105,5 @@ pub const EN: &[(&str, &str)] = &[
     ("Bağlantı noktası yalnızca klasörlere oluşturulabilir. Dosyalar için sabit ya da sembolik bağlantı kullanın.", "A junction can only be created to a folder. For files, use a hard or symbolic link."),
     ("Bağlantı noktası yalnızca yerel bir sürücüdeki klasörü gösterebilir.", "A junction can only point to a folder on a local drive."),
     ("Bu klasörün dosya sistemi bu tür bağlantıyı desteklemiyor.", "This folder's file system doesn't support this kind of link."),
+    ("Sürücü", "Drive"),
 ];
