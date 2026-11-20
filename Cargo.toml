@@ -5,7 +5,8 @@ members = ["crates/rf-core", "crates/rf-win", "crates/rf-app", "crates/rf-nearby
 exclude = ["crates/rf-mac", "macos", "vendor/velopack"]
 
 [workspace.package]
-version = "1.2.0"
+# fork versions: the original's X.Y.Z -> X.Y.(Z*100+N): 0.9.3 -> 0.9.301, 1.2.0 -> 1.2.1, 1.2.1 -> 1.2.101 (they must grow, so updates from this fork's releases take)
+version = "1.2.1"
 edition = "2024"
 license = "MIT"
 publish = false
