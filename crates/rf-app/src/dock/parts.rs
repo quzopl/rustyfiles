@@ -114,6 +114,22 @@ impl Part {
     }
 }
 
+/// A dock the guard started as the Windows shell IS the shell (the desktop, Start, the tray, the keys): it runs with the Dock's switch
+/// on whatever the file says. Issue 1085: with `dock_enabled = false` the shell's host ran with its parts off, and turning the switch
+/// off stopped the host, which the guard started again at once. Applied to this process's copy of the settings where it reads them.
+pub fn hold_on_as_shell(s: &mut Settings) {
+    hold_on(std::env::var_os(rf_win::shellhost::ready::VAR).is_some(), s);
+}
+
+/// [`hold_on_as_shell`], told whether this process is the shell. Its own desktop too: there is no Explorer desktop under the shell, and
+/// "use Windows' own desktop" (`shell_desktop_cover` off) left the screen black (issue 812).
+fn hold_on(as_shell: bool, s: &mut Settings) {
+    if as_shell {
+        s.dock_enabled = true;
+        s.shell_desktop_cover = true;
+    }
+}
+
 /// Whether the part runs with these settings: the one switch is on and the part is not held off by its own value.
 pub fn runs(s: &Settings, part: Part) -> bool {
     s.dock_enabled && part.own_value(s)
@@ -152,7 +168,7 @@ pub fn held_off_line(s: &Settings) -> Option<String> {
 // ---------------------------------------------------------------- the texts of the one switch
 
 pub fn switch_title() -> &'static str {
-    t!("rustyfiles Dock'unu kullan (deneysel)")
+    t!("rustyfiles Dock'unu kullan")
 }
 
 /// What the one switch does, one short line each (the Settings search reads it, so the old names are in it: masaüstü, görev çubuğu,
@@ -169,11 +185,6 @@ pub fn keyboard_warning() -> &'static str {
 /// The warning about the taskbar, under the switch.
 pub fn taskbar_warning() -> &'static str {
     t!("Windows'un hiçbir görev çubuğu ayarı değiştirilmez. Görev çubuğu, Dock durunca geri gelir. Dock beklenmedik biçimde ölürse küçük bir yardımcı program (rustyfiles-shellguard.exe) onu bir iki saniye içinde geri getirir; yardımcı çalışmıyorsa görev çubuğu hiç gizlenmez.")
-}
-
-/// The line under the switch while the parts' real path has not been run on a PC (the lead removes it once it has been).
-pub fn untried_line() -> &'static str {
-    t!("Henüz hiç çalıştırılmadı: bu özelliğin gerçek yolu bir bilgisayarda denenmedi, yalnızca sahte girdilerle sınandı.")
 }
 
 /// The line on the Masaüstü page: the desktop has no switch of its own.
@@ -255,6 +266,17 @@ pub fn failure_lines(failures: &[(Part, Why)]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::dock_page::while_turkish;
+
+    /// Issue 812: as the shell there is no Explorer desktop, so "use Windows' own desktop" left a black screen: the shell runs with
+    /// its own desktop, and the Dock's switch on, whatever the file says. Outside the shell nothing changes.
+    #[test]
+    fn as_the_shell_the_dock_and_its_desktop_run_whatever_the_file_says() {
+        let mut s = Settings { dock_enabled: false, shell_desktop_cover: false, ..Default::default() };
+        hold_on(false, &mut s);
+        assert!(!s.dock_enabled && !s.shell_desktop_cover);
+        hold_on(true, &mut s);
+        assert!(s.dock_enabled && s.shell_desktop_cover);
+    }
 
     fn on() -> Settings {
         Settings { dock_enabled: true, ..Default::default() }
@@ -484,7 +506,6 @@ mod tests {
             for word in ["masaüstü", "görev çubuğu", "tepsi", "Windows tuşu", "Alt+Tab", "Başlat", "arama", "denetim merkezi"] {
                 assert!(hay.contains(&rf_core::entry::fold_case(word)), "the one switch's texts do not contain `{word}`");
             }
-            assert!(switch_title().contains("(deneysel)"));
             assert!(switch_description().lines().count() >= 4 && switch_description().lines().all(|l| l.chars().count() < 110), "a few short lines");
         });
     }

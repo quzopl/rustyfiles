@@ -193,6 +193,9 @@ struct CoverWindow {
     hwnd: isize,
     /// The monitor this window was last made or placed for.
     seen: Have,
+    /// Whether a live wallpaper child window is currently covering this monitor (transparent cover
+    /// when `true`, normal static wallpaper fallback when `false`).
+    live_active: bool,
 }
 
 /// What was read once for all the monitors.
@@ -207,6 +210,10 @@ struct Shared {
 struct CoverHost {
     /// A number for this start of cover mode: events from an earlier one (switched off and on again quickly) are ignored.
     generation: u64,
+    /// Last applied value of `Settings::desktop_live_wallpaper` (opt-in live wallpaper support).
+    live_wallpaper: bool,
+    /// Whether the lightweight live-wallpaper monitor watcher loop is currently running.
+    live_watch_running: bool,
     windows: Vec<CoverWindow>,
     shared: Option<Shared>,
     wallpaper: Option<Wallpaper>,
@@ -218,21 +225,55 @@ struct CoverHost {
     _zwatch: Option<rf_win::desktop::cover::ZWatch>,
 }
 
+/// Window backdrop for desktop cover windows: transparent while live wallpaper apps are enabled so
+/// apps behind the icons show through, opaque otherwise.
+pub(crate) fn cover_background(live_wallpaper: bool) -> WindowBackgroundAppearance {
+    if live_wallpaper { WindowBackgroundAppearance::Transparent } else { WindowBackgroundAppearance::Opaque }
+}
+
 impl Global for CoverHost {}
 
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Selects which wallpaper snapshot to emit: when Explorer is active (`ComThenRegistry`), a transient COM error keeps the last good
+/// COM snapshot instead of falling back to the single-wallpaper registry source (which would overwrite per-monitor wallpapers and
+/// flicker when COM answers again).
+pub fn choose_wallpaper(route: rf_core::desktop::cover::bare::Route, com: Option<Wallpaper>, last_com: &mut Option<Wallpaper>, registry: impl FnOnce() -> Wallpaper) -> Wallpaper {
+    use rf_core::desktop::cover::bare::Route;
+    match route {
+        Route::ComThenRegistry => match com {
+            Some(w) if !w.monitors.is_empty() => {
+                *last_com = Some(w.clone());
+                w
+            }
+            _ => last_com.clone().unwrap_or_else(registry),
+        },
+        Route::RegistryOnly => {
+            *last_com = None;
+            registry()
+        }
+    }
+}
+
 /// Wallpaper reads for the follower: the monitors as they are now, so that a monitor that came meanwhile has its picture.
-struct SystemWallpaper;
+#[derive(Default)]
+struct SystemWallpaper {
+    last_com: std::sync::Mutex<Option<Wallpaper>>,
+}
 
 impl WallpaperReader for SystemWallpaper {
     fn read(&self) -> Wallpaper {
         let infos = monitors::list();
         // with no shell desktop window the registry alone is read: the COM object may never answer without Explorer (see bare.rs)
-        match rf_core::desktop::cover::bare::route_for(rf_win::desktop::bare::state_now()) {
-            rf_core::desktop::cover::bare::Route::ComThenRegistry => source::read_wallpaper(&infos),
-            route => rf_win::desktop::wallpaper::current_via(route, Arc::new(rf_win::desktop::registry::SystemRegistry), &monitors::device_rects(&infos)),
-        }
+        let route = rf_core::desktop::cover::bare::route_for(rf_win::desktop::bare::state_now());
+        let reg = Arc::new(rf_win::desktop::registry::SystemRegistry);
+        let com = if matches!(route, rf_core::desktop::cover::bare::Route::ComThenRegistry) {
+            rf_win::desktop::wallpaper::read_com(reg.clone()).ok()
+        } else {
+            None
+        };
+        let mut last = self.last_com.lock().unwrap_or_else(|p| p.into_inner());
+        choose_wallpaper(route, com, &mut last, || rf_win::desktop::wallpaper::current_via(rf_core::desktop::cover::bare::Route::RegistryOnly, reg, &monitors::device_rects(&infos)))
     }
 }
 
@@ -259,22 +300,145 @@ pub fn on_settings(cx: &mut App) {
     match (want, cx.has_global::<CoverHost>()) {
         (true, false) => start(cx),
         (false, true) => stop(cx),
-        _ => {}
+        (true, true) => sync_live_wallpaper(cx),
+        (false, false) => {}
     }
+}
+
+/// Keeps the per-monitor transparent cover appearance and the shell-mode `Progman` / `WorkerW` host
+/// in line with `Settings::desktop_live_wallpaper` while cover mode is running, without restarting the
+/// desktop. Monitors with no active live wallpaper keep showing the user's normal static wallpaper.
+fn sync_live_wallpaper(cx: &mut App) {
+    let live = cx.try_global::<Settings>().is_some_and(|s| s.desktop_live_wallpaper);
+    let host_changed = rf_win::desktop::wallhost::sync(live);
+    let Some(prev) = cx.try_global::<CoverHost>().map(|h| h.live_wallpaper) else { return };
+    if prev != live {
+        cx.global_mut::<CoverHost>().live_wallpaper = live;
+        if live {
+            ensure_live_watch(cx);
+        } else {
+            cx.global::<CoverHost>()._follower.poke(rf_win::desktop::wallwatch::Cause::Manual);
+        }
+    }
+    sync_live_monitors(cx);
+    if prev != live || host_changed {
+        cx.foreground_executor()
+            .spawn(async {
+                rf_win::desktop::cover::reinsert_all();
+            })
+            .detach();
+    }
+}
+
+/// Updates each monitor's cover window to be transparent only while a live wallpaper app is actively
+/// drawing on that monitor, and opaque with the user's static wallpaper otherwise. Returns `true`
+/// when at least one monitor currently shows a live wallpaper.
+fn sync_live_monitors(cx: &mut App) -> bool {
+    let Some(live_enabled) = cx.try_global::<CoverHost>().map(|h| h.live_wallpaper) else { return false };
+    let rects = if live_enabled { rf_win::desktop::wallhost::active_wallpaper_rects() } else { Vec::new() };
+    let mut updates: Vec<(WindowHandle<DesktopView>, Entity<DesktopView>, bool)> = Vec::new();
+    let mut any_active = false;
+    let mut returned_to_static = false;
+    {
+        let host = cx.global_mut::<CoverHost>();
+        for w in &mut host.windows {
+            let active = live_enabled && rf_win::desktop::wallhost::monitor_has_live_wallpaper(w.seen.rect, &rects);
+            any_active |= active;
+            if w.live_active != active {
+                w.live_active = active;
+                if !active {
+                    returned_to_static = true;
+                }
+                updates.push((w.handle, w.view.clone(), active));
+            }
+        }
+    }
+    if !updates.is_empty() {
+        for (handle, view, active) in updates {
+            let bg = cover_background(active);
+            let _ = handle.update(cx, |_, window, _| {
+                window.set_background_appearance(bg);
+                window.refresh();
+            });
+            view.update(cx, |v, cx| v.set_live_active(active, cx));
+        }
+        if returned_to_static && let Some(host) = cx.try_global::<CoverHost>() && host.wallpaper.is_none() {
+            host._follower.poke(rf_win::desktop::wallwatch::Cause::Manual);
+        }
+        sync_corner_patches(cx);
+    }
+    any_active
+}
+
+/// Runs a lightweight per-monitor check ONLY while `desktop_live_wallpaper` is on so covers switch
+/// smoothly between the user's static wallpaper and an attached live wallpaper without black voids.
+fn ensure_live_watch(cx: &mut App) {
+    let Some((generation, live, running)) = cx.try_global::<CoverHost>().map(|h| (h.generation, h.live_wallpaper, h.live_watch_running)) else {
+        return;
+    };
+    if !live || running {
+        return;
+    }
+    cx.global_mut::<CoverHost>().live_watch_running = true;
+    cx.spawn(async move |cx| {
+        let mut last_epoch = rf_win::desktop::wallhost::spawn_epoch();
+        // Check briskly for a moment right after enabling so an already-running app attaching via
+        // TaskbarCreated appears immediately.
+        let mut burst: u8 = 10;
+        loop {
+            let wait = cx.update(|cx| {
+                let Some(host) = cx.try_global::<CoverHost>() else { return None };
+                if host.generation != generation || !host.live_wallpaper {
+                    if host.generation == generation {
+                        cx.global_mut::<CoverHost>().live_watch_running = false;
+                    }
+                    return None;
+                }
+                let any_active = sync_live_monitors(cx);
+                let ep = rf_win::desktop::wallhost::spawn_epoch();
+                if ep != last_epoch {
+                    last_epoch = ep;
+                    burst = 10;
+                }
+                if burst > 0 {
+                    burst -= 1;
+                    Some(Duration::from_millis(200))
+                } else if any_active {
+                    Some(Duration::from_millis(1000))
+                } else {
+                    Some(Duration::from_millis(500))
+                }
+            });
+            match wait {
+                Some(d) => cx.background_executor().timer(d).await,
+                None => break,
+            }
+        }
+    })
+    .detach();
 }
 
 /// The shell host noticed that the shell's desktop window came or went (Explorer closed, restarted, replaced). The desktop windows are
 /// placed again at once (to the bottom of the z-order without a shell desktop, directly above it with one) and the wallpaper is read
 /// again, by the route that fits (see `rf_core::desktop::cover::bare`). Nothing at all while cover mode is off.
 pub fn shell_changed(cx: &mut App) {
-    let Some(host) = cx.try_global::<CoverHost>() else { return };
-    host._follower.poke(rf_win::desktop::wallwatch::Cause::Manual);
+    let Some(_) = cx.try_global::<CoverHost>() else { return };
+    let live = cx.try_global::<Settings>().is_some_and(|s| s.desktop_live_wallpaper);
+    // Start our shell-mode wallpaper host when Explorer leaves, or stop it immediately when Explorer returns.
+    let host_changed = rf_win::desktop::wallhost::sync(live);
+    cx.global::<CoverHost>()._follower.poke(rf_win::desktop::wallwatch::Cause::Manual);
     // (from the message loop, with the app not borrowed: moving a window answers messages the toolkit must be able to take)
     cx.foreground_executor()
-        .spawn(async {
-            rf_win::desktop::bare::shell_changed();
+        .spawn(async move {
+            let placed = rf_win::desktop::bare::shell_changed();
+            if host_changed && !placed {
+                rf_win::desktop::cover::reinsert_all();
+            }
         })
         .detach();
+    // (Explorer's desktop came or went: the left-out row is patched whole without it, under the round corners only with it)
+    sync_live_monitors(cx);
+    sync_corner_patches(cx);
 }
 
 /// The display configuration changed (a monitor came or went, a resolution, a scale, a work area). The windows follow once the
@@ -338,9 +502,14 @@ fn start(cx: &mut App) {
     let mut args = super::desktop::args::parse(&[], env_dir.as_deref());
     args.writable = guard.is_none();
     let settings = cx.global::<Settings>();
+    // "Copy Windows' desktop layout" (Settings > Masaüstü): taken once, here, and cleared; the loader below imports again for it
+    let copy_windows = settings.desktop_copy_windows;
     let visibility = Visibility { show_hidden: settings.show_hidden, show_system: settings.show_system_files, dot_hidden: false };
     let config_dir = crate::settings::app_dir();
 
+    if copy_windows {
+        crate::settings::update(cx, |s| s.desktop_copy_windows = false);
+    }
     let load_tx = tx.clone();
     let spawned = std::thread::Builder::new().name("rf-cover-load".into()).spawn(move || {
         let change_tx = parking_lot::Mutex::new(load_tx.clone());
@@ -353,6 +522,9 @@ fn start(cx: &mut App) {
         let (user, public) = (rf_win::desktop::items::user_desktop_dir(), rf_win::desktop::items::public_desktop_dir());
         let specs = loaded.backend.specs.clone();
         // (a protected Desktop imports nothing either: it is not meant to be touched, and the layout file is not ours to settle yet)
+        if copy_windows {
+            loaded.store.imported_from_explorer = false;
+        }
         let outcome = import_view_once(&mut loaded.store, scratch || loaded.backend.read_only, &specs, || rf_win::desktop::import::read_explorer_positions(user, public).map(|p| RawView { positions: p.positions, spacing: p.spacing, icon_px: p.icon_px }));
         match &outcome {
             ImportOutcome::Imported { fit, total } => log::info!("cover: imported the positions of {fit} of {total} icons from Explorer"),
@@ -371,7 +543,7 @@ fn start(cx: &mut App) {
     crate::dock::parts_status::note(crate::dock::parts::Part::Desktop, None);
 
     let wall_tx = parking_lot::Mutex::new(tx.clone());
-    let follower = Follower::start(&SystemWatch::standard(), Arc::new(SystemWallpaper), Arc::new(rf_win::desktop::wallpaper::DiskStamper), Duration::from_millis(400), move |wp, _| {
+    let follower = Follower::start(&SystemWatch::standard(), Arc::new(SystemWallpaper::default()), Arc::new(rf_win::desktop::wallpaper::DiskStamper), Duration::from_millis(400), move |wp, _| {
         let _ = wall_tx.lock().unbounded_send(Event::Wallpaper(Box::new(wp)));
     });
     let z_tx = parking_lot::Mutex::new(tx.clone());
@@ -384,9 +556,13 @@ fn start(cx: &mut App) {
             None
         }
     };
+    let live_wallpaper = cx.try_global::<Settings>().is_some_and(|s| s.desktop_live_wallpaper);
+    rf_win::desktop::wallhost::sync(live_wallpaper);
     rf_win::desktop::bare::begin();
     cx.set_global(CoverHost {
         generation,
+        live_wallpaper,
+        live_watch_running: false,
         windows: Vec::new(),
         shared: None,
         wallpaper: None,
@@ -396,6 +572,9 @@ fn start(cx: &mut App) {
         _follower: follower,
         _zwatch: zwatch,
     });
+    if live_wallpaper {
+        ensure_live_watch(cx);
+    }
     log::info!("cover: on (generation {generation})");
     drive(rx, generation, cx);
 }
@@ -514,11 +693,15 @@ fn reconcile(cx: &mut App) {
     for (key, v) in list {
         v.update(cx, |v, cx| v.monitors_changed(infos.clone(), &key, cx));
     }
-    // the wallpaper's pictures follow the monitors' order: read it again
-    if let Some(host) = cx.try_global::<CoverHost>() {
+    // only a change in monitors or their geometry (not a work-area relayout from dock settings) asks to re-read the wallpaper
+    if ops.iter().any(|op| !matches!(op, Op::Relayout(_)))
+        && let Some(host) = cx.try_global::<CoverHost>()
+    {
         host._follower.poke(rf_win::desktop::wallwatch::Cause::Manual);
+        rf_win::desktop::wallhost::sync_geometry();
     }
     // (a window made just now is not on the screen yet and gets its patches when it is: see `create`)
+    sync_live_monitors(cx);
     sync_corner_patches(cx);
 }
 
@@ -527,10 +710,18 @@ fn reconcile(cx: &mut App) {
 /// radius is the setting's logical px at each monitor's own scale, as the view draws it.
 fn sync_corner_patches(cx: &mut App) {
     let radius = cx.try_global::<Settings>().map_or(0, |s| i32::from(s.desktop_corner_radius));
+    // with no Explorer's desktop under the covers the left-out row shows Windows' bare dark grey: the whole row is patched then
+    let bare = rf_win::desktop::bare::state_now() == rf_core::desktop::cover::bare::State::Bare;
     let Some(host) = cx.try_global::<CoverHost>() else { return };
     for w in &host.windows {
-        let px = (radius as f32 * w.seen.scale_percent as f32 / 100.0).round() as i32;
-        rf_win::desktop::cornerpatch::set(w.hwnd, &corners::bottom_patches(w.seen.rect, px, TRIMMED_ROWS));
+        let rects = if w.live_active {
+            // While a live wallpaper app draws behind this transparent cover, leave the bottom row unobstructed.
+            Vec::new()
+        } else {
+            let px = (radius as f32 * w.seen.scale_percent as f32 / 100.0).round() as i32;
+            if bare { corners::bottom_rows(w.seen.rect, TRIMMED_ROWS) } else { corners::bottom_patches(w.seen.rect, px, TRIMMED_ROWS) }
+        };
+        rf_win::desktop::cornerpatch::set(w.hwnd, &rects);
     }
 }
 
@@ -541,6 +732,24 @@ fn display_of(m: &MonitorInfo, cx: &App) -> Option<DisplayId> {
         is_same_display((f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)), m)
     })
     .map(|d| d.id())
+}
+
+/// The new tries made since a desktop window last opened (see `rf_win::dock::monitors::reopen_delay_ms`).
+static REOPEN_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A monitor's desktop window could not be opened (the graphics device is away while a display driver is updated): the windows are
+/// brought in line with the monitors again a little later, a few times.
+fn reopen_later(cx: &mut App) {
+    let attempt = REOPEN_TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Some(ms) = rf_win::dock::monitors::reopen_delay_ms(attempt) else {
+        log::error!("cover: giving up on the window that could not be opened, until the monitors change");
+        return;
+    };
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_millis(ms)).await;
+        cx.update(reconcile);
+    })
+    .detach();
 }
 
 fn create(infos: &[MonitorInfo], index: usize, cx: &mut App) {
@@ -558,6 +767,7 @@ fn create(infos: &[MonitorInfo], index: usize, cx: &mut App) {
         wallpaper: host.wallpaper.clone(),
         virtual_names: shared.names.clone(),
     };
+    let live_active = host.live_wallpaper && rf_win::desktop::wallhost::monitor_has_live_wallpaper(m.rect, &rf_win::desktop::wallhost::active_wallpaper_rects());
     // The window is made HIDDEN, and shown by `place` below once it is a cover window: made visible at once it would flash above
     // every program (a pop-up starts topmost) before the first message of the loop.
     let opts = WindowOptions {
@@ -570,20 +780,28 @@ fn create(infos: &[MonitorInfo], index: usize, cx: &mut App) {
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Opaque,
+        window_background: cover_background(live_active),
         ..Default::default()
     };
-    let handle = match cx.open_window(opts, move |_, cx| cx.new(|cx| DesktopView::hosted(hosted, cx))) {
+    let handle = match cx.open_window(opts, move |_, cx| {
+        cx.new(|cx| {
+            let mut v = DesktopView::hosted(hosted, cx);
+            v.set_live_active(live_active, cx);
+            v
+        })
+    }) {
         Ok(h) => h,
         Err(e) => {
             log::error!("cover: cannot open a window for a monitor: {e:#}");
+            reopen_later(cx);
             return;
         }
     };
+    REOPEN_TRIES.store(0, std::sync::atomic::Ordering::Relaxed);
     let Ok(hwnd) = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)) else { return };
     let Ok(view) = handle.entity(cx) else { return };
     let seen = Have { key: m.device_key.clone(), rect: m.rect, scale_percent: m.scale_percent, work: m.work };
-    cx.global_mut::<CoverHost>().windows.push(CoverWindow { key: m.device_key.clone(), handle, view: view.clone(), hwnd, seen });
+    cx.global_mut::<CoverHost>().windows.push(CoverWindow { key: m.device_key.clone(), handle, view: view.clone(), hwnd, seen, live_active });
     let rect = m.rect;
     // the style, the procedure, the place and the show: from the message loop
     cx.spawn(async move |cx| {
@@ -636,6 +854,7 @@ pub fn stop(cx: &mut App) {
         let _ = w.handle.update(cx, |_, window, _| window.remove_window());
     }
     rf_win::desktop::cover::set_raised(false);
+    rf_win::desktop::wallhost::stop();
     rf_win::desktop::bare::end();
     drop(host);
     log::info!("cover: off");
@@ -846,5 +1065,70 @@ mod tests {
         assert!(note.is_some());
         assert!(read_only_for(&bad, &mode), "a bad scratch value never makes the real Desktop writable");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn transient_com_failure_keeps_per_monitor_wallpapers_while_shell_exists() {
+        use rf_core::desktop::cover::bare::Route;
+        use rf_core::desktop::geom::Rgb;
+        use rf_core::desktop::placement::Position;
+        use rf_core::desktop::wallpaper::{BackgroundKind, MonitorWallpaper, Source, Wallpaper};
+        use std::path::PathBuf;
+
+        let com_wp = Wallpaper {
+            source: Source::DesktopWallpaperCom,
+            monitors: vec![
+                MonitorWallpaper { device: "A".into(), rect: Rect::new(0, 0, 1920, 1080), picture: Some(PathBuf::from(r"C:\a.png")) },
+                MonitorWallpaper { device: "B".into(), rect: Rect::new(1920, 0, 3840, 1080), picture: Some(PathBuf::from(r"C:\b.png")) },
+            ],
+            position: Position::Fill,
+            position_assumed: false,
+            background: Rgb(0, 0, 0),
+            kind: BackgroundKind::Picture,
+            slideshow: None,
+            per_desktop: Vec::new(),
+        };
+        let reg_wp = Wallpaper {
+            source: Source::Registry,
+            monitors: vec![
+                MonitorWallpaper { device: "A".into(), rect: Rect::new(0, 0, 1920, 1080), picture: Some(PathBuf::from(r"C:\transcoded")) },
+                MonitorWallpaper { device: "B".into(), rect: Rect::new(1920, 0, 3840, 1080), picture: Some(PathBuf::from(r"C:\transcoded")) },
+            ],
+            ..com_wp.clone()
+        };
+
+        let mut last = None;
+        let first = super::choose_wallpaper(Route::ComThenRegistry, Some(com_wp.clone()), &mut last, || reg_wp.clone());
+        assert_eq!(first.source, Source::DesktopWallpaperCom);
+        // Transient COM timeout/busy during Dock settings relayout must NOT overwrite COM wallpapers with registry fallback.
+        let transient = super::choose_wallpaper(Route::ComThenRegistry, None, &mut last, || reg_wp.clone());
+        assert_eq!(transient, com_wp);
+        // A wallpaper changed while COM was failing must still show up on the next good read.
+        let changed = Wallpaper {
+            monitors: vec![
+                MonitorWallpaper { device: "A".into(), rect: Rect::new(0, 0, 1920, 1080), picture: Some(PathBuf::from(r"C:\a2.png")) },
+                MonitorWallpaper { device: "B".into(), rect: Rect::new(1920, 0, 3840, 1080), picture: Some(PathBuf::from(r"C:\b.png")) },
+            ],
+            ..com_wp.clone()
+        };
+        let recovered = super::choose_wallpaper(Route::ComThenRegistry, Some(changed.clone()), &mut last, || reg_wp.clone());
+        assert_eq!(recovered, changed);
+        assert_eq!(last.as_ref(), Some(&changed));
+        // When Explorer actually leaves, RegistryOnly cleanly switches to registry fallback and clears last COM cache.
+        let bare = super::choose_wallpaper(Route::RegistryOnly, None, &mut last, || reg_wp.clone());
+        assert_eq!(bare.source, Source::Registry);
+        assert!(last.is_none());
+    }
+
+    #[test]
+    fn live_wallpaper_setting_defaults_off_and_controls_cover_transparency() {
+        use gpui_kit::WindowBackgroundAppearance;
+        let def = Settings::default();
+        assert!(!def.desktop_live_wallpaper, "off by default so static desktops stay opaque");
+        assert_eq!(super::cover_background(false), WindowBackgroundAppearance::Opaque);
+        assert_eq!(super::cover_background(true), WindowBackgroundAppearance::Transparent);
+        let on = Settings { desktop_live_wallpaper: true, ..Default::default() };
+        let back = Settings::parse_lenient_pub(&toml::to_string_pretty(&on).unwrap()).unwrap();
+        assert!(back.desktop_live_wallpaper);
     }
 }

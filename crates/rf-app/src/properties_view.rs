@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -37,9 +37,33 @@ use crate::theme::{self, Palette};
 
 const READONLY: u32 = 0x1;
 const HIDDEN: u32 = 0x2;
+const SYSTEM: u32 = 0x4;
 
-/// Opens a Properties window for `paths` (one window per call), on the display of the window
-/// in front.
+thread_local! {
+    /// The Properties windows that are open: the items each one shows (see [`same_items`]), whether it is locked, its window.
+    static OPEN: std::cell::RefCell<Vec<(Vec<String>, bool, AnyWindowHandle)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The items of a Properties window as one value that is equal for the same items in any order and any letter case.
+fn same_items(paths: &[PathBuf]) -> Vec<String> {
+    let mut key: Vec<String> = paths.iter().map(|p| p.to_string_lossy().trim_end_matches('\\').to_lowercase()).collect();
+    key.sort();
+    key.dedup();
+    key
+}
+
+/// The window that already shows exactly these items, if it is still open. Windows that were closed leave the list here.
+fn open_window_for(key: &[String], locked: bool, cx: &mut App) -> Option<AnyWindowHandle> {
+    let all: Vec<(Vec<String>, bool, AnyWindowHandle)> = OPEN.with(|o| std::mem::take(&mut *o.borrow_mut()));
+    let alive: Vec<_> = all.into_iter().filter(|(_, _, h)| h.update(cx, |_, _, _| ()).is_ok()).collect();
+    let found = alive.iter().find(|(k, l, _)| k.as_slice() == key && *l == locked).map(|(_, _, h)| *h);
+    OPEN.with(|o| *o.borrow_mut() = alive);
+    found
+}
+
+/// Opens a Properties window for `paths`, on the display of the window in front. One window per item (or per set of items): asked
+/// again for what a window already shows, that window comes to the front instead of a second one opening over it (issue 337:
+/// every click on Properties opened another window, and the earlier ones lay behind the main window).
 pub fn open(paths: Vec<PathBuf>, images: Entity<ImageCache>, cx: &mut App) {
     open_with(paths, images, false, cx);
 }
@@ -48,34 +72,160 @@ pub fn open(paths: Vec<PathBuf>, images: Entity<ImageCache>, cx: &mut App) {
 /// the compatibility settings ... are all applied in one place, [`PropsView::apply`], which refuses). The desktop preview uses it
 /// for files it is not allowed to change.
 pub fn open_with(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: bool, cx: &mut App) {
+    open_on(paths, images, locked, Page::General, cx)
+}
+
+/// [`open_with`] on page `start` (General, or the Hashes of one file).
+fn open_on(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: bool, start: Page, cx: &mut App) {
+    open_on_display(paths, images, locked, start, true, cx)
+}
+
+/// `may_wait`: the window in front may be asked for its display later, once it is free (see below).
+fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: bool, start: Page, may_wait: bool, cx: &mut App) {
     if paths.is_empty() {
         return;
     }
-    let display = cx.active_window().and_then(|w| w.update(cx, |_, w, cx| w.display(cx).map(|d| d.id())).ok().flatten());
+    let key = same_items(&paths);
+    if let Some(open) = open_window_for(&key, locked, cx) {
+        if open.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            return;
+        }
+    }
+    // The window in front names the display. Opened from that window's own click (the preview's "Calculate hash", its right-click
+    // menu), the window is in the middle of being updated and cannot be asked: the display came back empty and the window opened on
+    // the primary monitor, whichever monitor the app was on (Discord, 2026-12-01: "Properties opens on the primary monitor"). Then it
+    // is asked once more right after, when that update is over.
+    let display = match cx.active_window().map(|w| w.update(cx, |_, w, cx| w.display(cx).map(|d| d.id()))) {
+        Some(Ok(d)) => d,
+        Some(Err(_)) if may_wait => {
+            cx.defer(move |cx| open_on_display(paths, images, locked, start, false, cx));
+            return;
+        }
+        _ => None,
+    };
+    // the size the user last left it at, or the default, never more than most of the display (it was 500 x 680 always, which filled a
+    // laptop's screen at 150 %: "it would be nice if file properties opened up in a small window", a Discord report)
+    let screen = display.and_then(|id| cx.find_display(id)).or_else(|| cx.primary_display()).map(|d| d.bounds().size);
+    let wanted = cx.global::<crate::settings::Settings>().props_size.unwrap_or(DEFAULT_SIZE);
+    let [w, h] = fit_size(wanted, screen.map(|s| [f32::from(s.width), f32::from(s.height)]));
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(500.), px(680.)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(w), px(h)), cx))),
         display_id: display,
-        window_min_size: Some(size(px(420.), px(460.))),
-        window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
+        window_min_size: Some(size(px(MIN_SIZE[0]), px(MIN_SIZE[1]))),
+        window_background: crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop),
         ..TitleBar::window_options()
     };
-    if let Err(e) = gpui_kit::open_window(options, cx, move |window, cx| {
+    match gpui_kit::open_window(options, cx, move |window, cx| {
         // it often lies over a main window: with glass behind it, the glass must not bend its picture
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
         cx.new(|cx| {
             let mut v = PropsView::new(paths, images, window, cx);
             v.locked = locked;
+            let eff = default_start_page(&v.paths, start);
+            // (opened on a page of its own: Hashes, or Shortcut / WebShortcut when opening a .lnk / .url)
+            if eff == Page::Hashes && v.paths.len() == 1 && v.paths[0].is_file() {
+                let path = v.paths[0].clone();
+                v.hash = Some(cx.new(|cx| crate::hash_panel::HashPanel::new(path, cx)));
+                v.start_page = Some(Page::Hashes);
+            } else if eff != Page::General {
+                v.start_page = Some(eff);
+            }
             v
         })
     }) {
-        log::error!("properties window: {e:#}");
+        Ok((handle, _)) => OPEN.with(|o| o.borrow_mut().push((key, locked, handle))),
+        Err(e) => log::error!("properties window: {e:#}"),
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// Opens Properties for one file on its Hashes page: the preview pane's "Calculate hash" (Discord, 2026-12-01: the hashes squeezed
+/// the preview; Files keeps them in Properties too). A Properties window of the file that is open already is brought forward.
+pub fn open_hashes(path: PathBuf, images: Entity<ImageCache>, cx: &mut App) {
+    open_on(vec![path], images, false, Page::Hashes, cx);
+}
+
+/// A Properties window renamed its item: it is that item's window from now on.
+fn items_changed(window: AnyWindowHandle, paths: &[PathBuf]) {
+    OPEN.with(|o| {
+        if let Some(entry) = o.borrow_mut().iter_mut().find(|(_, _, h)| *h == window) {
+            entry.0 = same_items(paths);
+        }
+    });
+}
+
+/// The Properties window's size the first time (logical px).
+pub const DEFAULT_SIZE: [f32; 2] = [520., 640.];
+/// The window's least size (as `window_min_size`).
+const MIN_SIZE: [f32; 2] = [460., 460.];
+
+fn default_start_page(paths: &[PathBuf], start: Page) -> Page {
+    if start != Page::General || paths.len() != 1 {
+        return start;
+    }
+    match ext_of(&paths[0]).as_str() {
+        "lnk" => Page::Shortcut,
+        "url" | "website" => Page::WebShortcut,
+        _ => Page::General,
+    }
+}
+
+/// `wanted`, no smaller than [`MIN_SIZE`] and no larger than 90 % of the display (`screen`, when known).
+fn fit_size(wanted: [f32; 2], screen: Option<[f32; 2]>) -> [f32; 2] {
+    let mut out = [wanted[0].max(MIN_SIZE[0]), wanted[1].max(MIN_SIZE[1])];
+    if let Some(s) = screen {
+        for i in 0..2 {
+            out[i] = out[i].min((s[i] * 0.9).max(MIN_SIZE[i]));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::{DEFAULT_SIZE, fit_size};
+
+    #[test]
+    fn a_window_is_found_again_by_its_items_in_any_order_and_letter_case() {
+        use super::same_items;
+        use std::path::PathBuf;
+        let a = same_items(&[PathBuf::from(r"C:\Docs\a.txt"), PathBuf::from(r"C:\Docs\B.txt")]);
+        let b = same_items(&[PathBuf::from(r"c:\docs\b.txt"), PathBuf::from(r"C:\Docs\a.txt")]);
+        assert_eq!(a, b);
+        assert_ne!(a, same_items(&[PathBuf::from(r"C:\Docs\a.txt")]));
+        // a folder with and without its closing backslash is one item
+        assert_eq!(same_items(&[PathBuf::from(r"C:\Docs\")]), same_items(&[PathBuf::from(r"C:\Docs")]));
+    }
+
+    #[test]
+    fn the_window_keeps_the_size_it_was_left_at_within_the_display() {
+        assert_eq!(fit_size(DEFAULT_SIZE, Some([1920., 1080.])), DEFAULT_SIZE);
+        assert_eq!(fit_size([700., 900.], Some([1920., 1080.])), [700., 900.]);
+        // a laptop at 150 %: 1366 x 768 physical is about 910 x 512 logical
+        assert_eq!(fit_size([500., 680.], Some([910., 512.])), [500., 460.8]);
+        // never under the least size
+        assert_eq!(fit_size([100., 100.], None), [460., 460.]);
+    }
+
+    #[test]
+    fn shortcuts_open_on_shortcut_tab_by_default() {
+        use super::{Page, default_start_page};
+        use std::path::PathBuf;
+        assert_eq!(default_start_page(&[PathBuf::from(r"C:\App\a.lnk")], Page::General), Page::Shortcut);
+        assert_eq!(default_start_page(&[PathBuf::from(r"C:\App\a.URL")], Page::General), Page::WebShortcut);
+        assert_eq!(default_start_page(&[PathBuf::from(r"C:\App\a.txt")], Page::General), Page::General);
+        assert_eq!(
+            default_start_page(&[PathBuf::from(r"C:\App\a.lnk"), PathBuf::from(r"C:\App\b.lnk")], Page::General),
+            Page::General
+        );
+        assert_eq!(default_start_page(&[PathBuf::from(r"C:\App\a.lnk")], Page::Hashes), Page::Hashes);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Page {
     General,
     Shortcut,
+    WebShortcut,
     Compat,
     Security,
     Details,
@@ -131,11 +281,12 @@ struct Attrs {
     indexed: Flag,
     compressed: Flag,
     encrypted: Flag,
+    system: Flag,
 }
 
 impl Attrs {
-    fn all(&mut self) -> [&mut Flag; 6] {
-        [&mut self.readonly, &mut self.hidden, &mut self.archive, &mut self.indexed, &mut self.compressed, &mut self.encrypted]
+    fn all(&mut self) -> [&mut Flag; 7] {
+        [&mut self.readonly, &mut self.hidden, &mut self.archive, &mut self.indexed, &mut self.compressed, &mut self.encrypted, &mut self.system]
     }
     fn changed(&self) -> bool {
         let mut c = *self;
@@ -149,7 +300,7 @@ impl Attrs {
 }
 
 /// Folds one item's attribute bits into the selection's tri-states.
-fn merge_attrs(acc: &mut [Option<bool>; 6], attrs: u32, first: bool) {
+fn merge_attrs(acc: &mut [Option<bool>; 7], attrs: u32, first: bool) {
     let bits = [
         attrs & READONLY != 0,
         attrs & HIDDEN != 0,
@@ -157,13 +308,14 @@ fn merge_attrs(acc: &mut [Option<bool>; 6], attrs: u32, first: bool) {
         attrs & NOT_INDEXED == 0,
         attrs & COMPRESSED != 0,
         attrs & ENCRYPTED != 0,
+        attrs & SYSTEM != 0,
     ];
     for (a, b) in acc.iter_mut().zip(bits) {
         *a = if first || *a == Some(b) { Some(b) } else { None };
     }
 }
 
-fn attrs_from(v: [Option<bool>; 6]) -> Attrs {
+fn attrs_from(v: [Option<bool>; 7]) -> Attrs {
     Attrs {
         readonly: Flag::load(v[0]),
         hidden: Flag::load(v[1]),
@@ -171,6 +323,7 @@ fn attrs_from(v: [Option<bool>; 6]) -> Attrs {
         indexed: Flag::load(v[3]),
         compressed: Flag::load(v[4]),
         encrypted: Flag::load(v[5]),
+        system: Flag::load(v[6]),
     }
 }
 
@@ -190,6 +343,7 @@ struct Loaded {
     pe: Option<rf_win::pe::PeInfo>,
     signatures: Option<rf_win::signature::Signatures>,
     link: Option<rf_win::shortcut::Details>,
+    web_shortcut: Option<Result<rf_win::internet_shortcut::InternetShortcut, String>>,
     /// The program the Compatibility tab is about (the file, or the shortcut's target).
     compat_exe: Option<PathBuf>,
     compat: Compat,
@@ -208,6 +362,8 @@ struct LinkInputs {
 }
 
 pub struct PropsView {
+    /// A pending write of the window's size (see `new`).
+    size_save: Option<Task<()>>,
     paths: Vec<PathBuf>,
     images: Entity<ImageCache>,
     page: Page,
@@ -238,6 +394,8 @@ pub struct PropsView {
     link: Option<rf_win::shortcut::Details>,
     link_loaded: Option<rf_win::shortcut::Details>,
     link_inputs: Option<LinkInputs>,
+    web_shortcut: Option<Result<rf_win::internet_shortcut::InternetShortcut, String>>,
+    url_input: Option<Entity<InputState>>,
     /// The Shortcut tab's "Shortcut key" field (see hotkey_field.rs).
     hotkey: crate::hotkey_field::HotkeyState,
     /// The Details tab's writable fields as loaded, and their text boxes (title, subject, tags,
@@ -258,6 +416,8 @@ pub struct PropsView {
     busy: bool,
     /// Opened by [`open_with`] as locked: [`PropsView::apply`] writes nothing.
     locked: bool,
+    /// The page asked for at the opening (see `open_hashes`): shown as soon as the item is read and the page is there.
+    start_page: Option<Page>,
     frame_dark: Option<bool>,
     cancel: Arc<AtomicBool>,
     focus: FocusHandle,
@@ -308,6 +468,22 @@ fn breakable(s: &str) -> String {
 impl PropsView {
     fn new(paths: Vec<PathBuf>, images: Entity<ImageCache>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        // the size the user gives the window is the next window's (written once the resize has settled)
+        cx.observe_window_bounds(window, |this, window, cx| {
+            if window.is_maximized() || window.is_fullscreen() {
+                return;
+            }
+            let s = window.bounds().size;
+            let now = [f32::from(s.width).round(), f32::from(s.height).round()];
+            if cx.global::<crate::settings::Settings>().props_size == Some(now) {
+                return;
+            }
+            this.size_save = Some(cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                cx.update(|cx| crate::settings::update(cx, |s| s.props_size = Some(now)));
+            }));
+        })
+        .detach();
         let single = paths.len() == 1 && !is_root(&paths[0]);
         let name = single.then(|| {
             let n = file_name(&paths[0]);
@@ -318,6 +494,7 @@ impl PropsView {
             })
         });
         let mut v = Self {
+            size_save: None,
             paths,
             images,
             page: Page::General,
@@ -344,6 +521,8 @@ impl PropsView {
             link: None,
             link_loaded: None,
             link_inputs: None,
+            web_shortcut: None,
+            url_input: None,
             hotkey: crate::hotkey_field::HotkeyState::new(window, cx),
             desc_loaded: None,
             desc_inputs: None,
@@ -362,6 +541,7 @@ impl PropsView {
             cancel: Default::default(),
             focus: cx.focus_handle(),
             locked: false,
+            start_page: None,
         };
         v.load(window, cx);
         window.focus(&v.focus, cx);
@@ -411,6 +591,14 @@ impl PropsView {
                         v.label_loaded = d.label.clone();
                         v.label_input = Some(mk_input(&d.label, window, cx));
                     }
+                    if let Some(result) = l.web_shortcut {
+                        if let Ok(shortcut) = &result {
+                            let input = mk_input(&shortcut.url, window, cx);
+                            cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                            v.url_input = Some(input);
+                        }
+                        v.web_shortcut = Some(result);
+                    }
                     if let Some(d) = l.link {
                         let mk = |s: &str, window: &mut Window, cx: &mut Context<Self>| {
                             let s = s.to_string();
@@ -430,7 +618,7 @@ impl PropsView {
                         v.link = Some(d);
                     }
                     if let Some(Ok(i)) = &l.info {
-                        let mut acc = [None; 6];
+                        let mut acc = [None; 7];
                         merge_attrs(&mut acc, i.attrs, true);
                         v.attrs = attrs_from(acc);
                         if v.drive.is_none() {
@@ -456,13 +644,13 @@ impl PropsView {
                 })
                 .detach();
             }
-            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(Totals, [Option<bool>; 6])>();
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(Totals, [Option<bool>; 7])>();
             std::thread::Builder::new()
                 .name("rf-props".into())
                 .spawn(move || {
                     let cache = crate::preview::size_cache();
                     let mut t = Totals::default();
-                    let mut acc = [None; 6];
+                    let mut acc = [None; 7];
                     let mut first_file = true;
                     for (i, p) in paths.iter().enumerate() {
                         if cancel.load(Ordering::Relaxed) {
@@ -600,6 +788,12 @@ impl PropsView {
         Some(d)
     }
 
+    fn url_now(&self, cx: &App) -> Option<String> {
+        let Some(Ok(shortcut)) = &self.web_shortcut else { return None };
+        let url = self.url_input.as_ref()?.read(cx).value().to_string();
+        (url != shortcut.url).then_some(url)
+    }
+
     /// The Details tab's writable fields as typed.
     fn desc_now(&self, cx: &App) -> Option<rf_win::props::Editable> {
         let i = self.desc_inputs.as_ref()?;
@@ -628,6 +822,7 @@ impl PropsView {
             || self.attrs.changed()
             || (self.blocked && self.unblock)
             || self.link_now(cx) != self.link_loaded
+            || self.url_now(cx).is_some()
             || self.compat != self.compat_loaded
             || self.folder_icon != self.folder_icon_loaded
             || self.desc_now(cx) != self.desc_loaded
@@ -662,7 +857,7 @@ impl PropsView {
         // attribute bits to set / clear, compression and encryption to switch
         let a = self.attrs;
         let (mut set, mut clear) = (0u32, 0u32);
-        for (flag, bit, inverted) in [(a.readonly, READONLY, false), (a.hidden, HIDDEN, false), (a.archive, ARCHIVE, false), (a.indexed, NOT_INDEXED, true)] {
+        for (flag, bit, inverted) in [(a.readonly, READONLY, false), (a.hidden, HIDDEN, false), (a.system, SYSTEM, false), (a.archive, ARCHIVE, false), (a.indexed, NOT_INDEXED, true)] {
             if let (true, Some(on)) = (flag.changed(), flag.now) {
                 if on != inverted {
                     set |= bit;
@@ -677,19 +872,36 @@ impl PropsView {
         let paths = self.paths.clone();
         let unblock = self.blocked && self.unblock;
         let link = self.link_now(cx).filter(|d| Some(d) != self.link_loaded.as_ref());
+        let web_shortcut = match (&self.web_shortcut, self.url_now(cx)) {
+            (Some(Ok(shortcut)), Some(url)) => Some((shortcut.clone(), url)),
+            _ => None,
+        };
         let compat = (self.compat != self.compat_loaded).then(|| (self.compat_exe.clone(), self.compat.clone()));
         let icon = (self.folder_icon != self.folder_icon_loaded).then(|| self.folder_icon.clone());
+        let icon_changed = icon.is_some();
         let desc = match (self.desc_loaded.clone(), self.desc_now(cx)) {
             (Some(was), Some(now)) if was != now => Some((was, now)),
             _ => None,
         };
         let label = self.label_now(cx);
+        // a mapped network drive's share: its name is changed as Explorer's Rename does, not on the server (issue 729)
+        let network_share =
+            self.drive.as_ref().filter(|d| d.kind == rf_win::drives::DriveKind::Network).and_then(|d| rf_win::drives::share_of(d.letter));
         let cancel = self.cancel.clone();
         self.busy = true;
         self.error = None;
         let task = cx.background_spawn(async move {
             let mut paths = paths;
             let named = |p: &Path, e: &dyn std::fmt::Display| format!("{}: {e}", file_name(p));
+            // Avoid saving the URL when the requested rename already conflicts.
+            if web_shortcut.is_some() {
+                if let Some(n) = &new_name {
+                    let to = paths[0].with_file_name(n);
+                    if to.exists() && !n.eq_ignore_ascii_case(&file_name(&paths[0])) {
+                        return Err(t!("Bu adla bir öğe zaten var").to_string());
+                    }
+                }
+            }
             if unblock {
                 rf_win::fileinfo::unblock(&paths[0]).map_err(|e| named(&paths[0], &e))?;
             }
@@ -718,13 +930,28 @@ impl PropsView {
                     }
                 }
             }
+            let mut saved_web = None;
+            if let Some((shortcut, url)) = &web_shortcut {
+                saved_web = Some(rf_win::internet_shortcut::save(&paths[0], shortcut, url).map_err(|e| named(&paths[0], &e))?);
+            }
             if let Some(d) = &link {
-                rf_win::shortcut::save(&paths[0], d).map_err(|e| named(&paths[0], &format!("{e:#}")))?;
+                if let Err(e) = rf_win::shortcut::save(&paths[0], d) {
+                    if rf_win::shortcut::is_access_denied(&e) {
+                        crate::admin_helper::save_shortcut(&paths[0], d)?;
+                    } else {
+                        return Err(named(&paths[0], &format!("{e:#}")));
+                    }
+                }
             }
             if let Some((was, now)) = &desc {
                 rf_win::props::set_editable(&paths[0], was, now).map_err(|e| named(&paths[0], &format!("{e:#}")))?;
             }
-            if let Some(l) = &label {
+            if let Some(l) = &label
+                && let Some(share) = &network_share
+            {
+                rf_win::drives::set_mapped_label(share, l).map_err(|e| named(&paths[0], &e))?;
+                rf_win::shell::notify_updated(&paths[0]);
+            } else if let Some(l) = &label {
                 // (a fixed drive needs an administrator: Windows says "access denied", we never elevate)
                 rf_win::volume::set_label(&paths[0], l).map_err(|e| match e.kind() {
                     std::io::ErrorKind::PermissionDenied => t!("Bu sürücünün etiketini değiştirmek yönetici izni ister").to_string(),
@@ -736,8 +963,8 @@ impl PropsView {
             }
             if let Some(icon) = &icon {
                 rf_win::folder_custom::set_folder_icon(&paths[0], icon.as_ref().map(|(f, i)| (f.as_str(), *i))).map_err(|e| named(&paths[0], &format!("{e:#}")))?;
-                // the list and the tree show the new icon, not the one they kept (issue 65)
-                crate::image_cache::refresh_folder_icons();
+                // the list and the tree show the new icon, not the one they kept (issues 65 and 349)
+                crate::image_cache::folder_icon_changed(&paths[0]);
             }
             let mut renamed = None;
             if let Some(n) = new_name {
@@ -750,16 +977,22 @@ impl PropsView {
                 renamed = Some((from, to.clone()));
                 paths[0] = to;
             }
-            Ok::<_, String>((paths, renamed))
+            Ok::<_, String>((paths, renamed, saved_web))
         });
         cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
             let _ = this.update_in(cx, |v, window, cx| {
                 v.busy = false;
                 match r {
-                    Ok((paths, renamed)) => {
+                    Ok((paths, renamed, saved_web)) => {
+                        if let Some(shortcut) = saved_web { v.web_shortcut = Some(Ok(shortcut)); }
                         if let Some((from, to)) = renamed {
                             crate::undo::push(crate::undo::UndoOp::Renamed { from, to });
+                        }
+                        items_changed(window.window_handle(), &paths);
+                        if icon_changed {
+                            // (the main window draws the folder too, in its list, its tree and its sidebar)
+                            cx.refresh_windows();
                         }
                         v.paths = paths;
                         v.attrs.commit();
@@ -779,6 +1012,7 @@ impl PropsView {
                             if let Some(d) = &mut v.drive {
                                 d.label = l;
                             }
+                            crate::workspace::refresh_places_everywhere(cx);
                         }
                         if close {
                             window.remove_window();
@@ -792,10 +1026,24 @@ impl PropsView {
         .detach();
     }
 
+    /// Items inside an archive: Windows has no file to show (issue 1271), so its Properties link is not offered.
+    fn in_archive(&self) -> bool {
+        self.paths.iter().any(|p| crate::archive_view::split_inside(p).is_some())
+    }
+
     fn windows_properties(&self) {
-        let p = self.paths[0].clone();
-        rf_win::sta::run(move |_| {
-            let _ = rf_win::shell::properties(&p);
+        let paths = self.paths.clone();
+        rf_win::sta::run(move |hwnd| {
+            // Several items: Windows' one dialog for all of them, through their shared menu's Properties, as File Explorer opens it.
+            // WHY (issue 1137): the link opened only the first item's properties, so the Details tab's "(multiple values)" and
+            // "Remove properties and personal information" could not be used on a selection.
+            if paths.len() > 1 {
+                match rf_win::ctxmenu::invoke_verb(hwnd, &rf_win::ctxmenu::ShellTarget::Items(paths.clone()), "properties", (0, 0)) {
+                    Ok(()) => return,
+                    Err(e) => log::warn!("Windows properties of {} items: {e:#}; the first one's instead", paths.len()),
+                }
+            }
+            let _ = rf_win::shell::properties(&paths[0]);
         });
     }
 
@@ -868,10 +1116,17 @@ impl PropsView {
 
     fn pages(&self) -> Vec<(Page, &'static str)> {
         let mut pages = vec![(Page::General, t!("Genel"))];
+        // an item inside an archive has no file of its own: security, details, sharing and hashes all read the disk (issue 1271)
+        if self.in_archive() {
+            return pages;
+        }
         let Some(path) = self.single() else { return pages };
         let Some(Ok(info)) = &self.info else { return pages };
         if self.link.is_some() {
             pages.push((Page::Shortcut, t!("Kısayol")));
+        }
+        if self.web_shortcut.is_some() {
+            pages.push((Page::WebShortcut, t!("Kısayol")));
         }
         if self.compat_exe.is_some() {
             pages.push((Page::Compat, t!("Uyumluluk")));
@@ -918,7 +1173,7 @@ impl PropsView {
                     if let Some(d) = self.pe.as_ref().and_then(|pe| pe.description.clone()).filter(|_| runs) {
                         card1.push(row(p, t!("Açıklama"), d));
                     }
-                    if !i.is_dir && !runs {
+                    if !i.is_dir && !runs && !self.in_archive() {
                         let app = i.opens_with.clone().unwrap_or_else(|| t!("Seçilmedi").to_string());
                         card1.push(row_with(
                             p,
@@ -932,7 +1187,7 @@ impl PropsView {
                     if i.is_dir {
                         let (size, contents) = match &self.folder {
                             Some(Some(fs)) => (
-                                format!("{} ({} {})", format::size(fs.bytes), group(fs.bytes), t!("bayt")),
+                                crate::preview::size_and_bytes(fs.bytes),
                                 format!("{} {}, {} {}", group(fs.files), t!("dosya"), group(fs.dirs), t!("klasör")),
                             ),
                             Some(None) if self.folder.is_some() => (t!("Hesaplanıyor…").into(), t!("Hesaplanıyor…").into()),
@@ -940,13 +1195,13 @@ impl PropsView {
                         };
                         card1.push(row(p, t!("Boyut"), size));
                         if let Some(d) = self.folder.as_ref().and_then(|f| f.as_ref()).and_then(|fs| fs.allocated) {
-                            card1.push(row(p, t!("Disk üzerindeki boyut"), format!("{} ({} {})", format::size(d), group(d), t!("bayt"))));
+                            card1.push(row(p, t!("Disk üzerindeki boyut"), crate::preview::size_and_bytes(d)));
                         }
                         card1.push(row(p, t!("İçerik"), contents));
                     } else {
-                        card1.push(row(p, t!("Boyut"), format!("{} ({} {})", format::size(i.size), group(i.size), t!("bayt"))));
+                        card1.push(row(p, t!("Boyut"), crate::preview::size_and_bytes(i.size)));
                         if let Some(d) = i.size_on_disk {
-                            card1.push(row(p, t!("Disk üzerindeki boyut"), format!("{} ({} {})", format::size(d), group(d), t!("bayt"))));
+                            card1.push(row(p, t!("Disk üzerindeki boyut"), crate::preview::size_and_bytes(d)));
                         }
                     }
                 }
@@ -963,8 +1218,8 @@ impl PropsView {
             card1.push(row(p, t!("Tür"), kind));
             card1.push(row(p, t!("Konum"), format!("{} {dir}", t!("Tümü şurada:"))));
             let suffix = if t.done { String::new() } else { format!(" — {}", t!("hesaplanıyor…")) };
-            card1.push(row(p, t!("Boyut"), format!("{} ({} {}){suffix}", format::size(t.bytes), group(t.bytes), t!("bayt"))));
-            card1.push(row(p, t!("Disk üzerindeki boyut"), format!("{} ({} {}){suffix}", format::size(t.on_disk), group(t.on_disk), t!("bayt"))));
+            card1.push(row(p, t!("Boyut"), format!("{}{suffix}", crate::preview::size_and_bytes(t.bytes))));
+            card1.push(row(p, t!("Disk üzerindeki boyut"), format!("{}{suffix}", crate::preview::size_and_bytes(t.on_disk))));
             card1.push(row(p, t!("İçerik"), format!("{} {}, {} {}", group(t.files), t!("dosya"), group(t.dirs), t!("klasör"))));
         }
         out.push(card(p, card1));
@@ -973,17 +1228,22 @@ impl PropsView {
         }
 
         if let Some(Ok(i)) = &self.info {
-            out.push(card(
-                p,
-                vec![
-                    row(p, t!("Oluşturulma"), format::datetime_full(i.created_ms)),
-                    row(p, t!("Değiştirilme"), format::datetime_full(i.modified_ms)),
-                    row(p, t!("Erişim"), format::datetime_full(i.accessed_ms)),
-                ],
-            ));
+            // (an archive keeps some of the three times or none: the ones it does not keep are left out, not shown empty)
+            let archived = self.in_archive();
+            let times: Vec<AnyElement> = [(t!("Oluşturulma"), i.created_ms), (t!("Değiştirilme"), i.modified_ms), (t!("Erişim"), i.accessed_ms)]
+                .into_iter()
+                .filter(|(_, ms)| !archived || *ms > 0)
+                .map(|(label, ms)| row(p, label, format::datetime_full(ms)))
+                .collect();
+            if !times.is_empty() {
+                out.push(card(p, times));
+            }
         }
 
-        out.push(self.render_attrs(p, cx));
+        // (the attributes of an item inside an archive cannot be set: there is no file to set them on)
+        if !self.in_archive() {
+            out.push(self.render_attrs(p, cx));
+        }
 
         if self.blocked {
             let on = self.unblock;
@@ -1001,7 +1261,7 @@ impl PropsView {
         }
         out.push(
             link_button(p, "win-props", L::ExternalLink, t!("Windows özellikleri (önceki sürümler ve diğerleri)…"))
-                .on_click(cx.listener(|v, _, _, _| v.windows_properties()))
+                .when(self.in_archive(), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties()))
                 .into_any_element(),
         );
         out
@@ -1027,6 +1287,7 @@ impl PropsView {
             section(p, t!("Öznitelikler")),
             flag("ro", if dir { t!("Salt okunur (yalnızca klasördeki dosyalar için geçerlidir)") } else { t!("Salt okunur") }, a.readonly, |a| &mut a.readonly, cx),
             flag("hid", t!("Gizli"), a.hidden, |a| &mut a.hidden, cx),
+            flag("sys", t!("Sistem özniteliği"), a.system, |a| &mut a.system, cx),
         ];
         let open = self.advanced_open;
         rows.push(
@@ -1083,7 +1344,7 @@ impl PropsView {
         };
         let used = d.total.saturating_sub(d.free);
         let frac = d.used_fraction().clamp(0.0, 1.0);
-        let bytes = |n: u64| format!("{} ({} {})", format::size(n), group(n), t!("bayt"));
+        let bytes = |n: u64| crate::preview::size_and_bytes(n);
         let swatch = |c: Hsla| div().size(px(12.)).rounded(px(3.)).bg(c).flex_shrink_0();
         let full = frac > 0.9;
         let used_color = if full { p.danger } else { p.accent };
@@ -1125,7 +1386,7 @@ impl PropsView {
                     .border_color(p.border)
                     .child(div().h_full().rounded(px(7.)).bg(used_color).w(relative(frac)))
                     .into_any_element(),
-                div().text_xs().text_color(p.text_secondary).child(format!("{} %{:.0}", t!("Dolu:"), frac * 100.0)).into_any_element(),
+                div().text_xs().text_color(p.text_secondary).child(format!("{} {}", t!("Dolu:"), crate::i18n::pct(frac * 100.0))).into_any_element(),
             ],
         ));
         if d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
@@ -1141,10 +1402,22 @@ impl PropsView {
         }
         out.push(
             link_button(p, "win-props", L::ExternalLink, t!("Windows özellikleri (araçlar, donanım, kota)…"))
-                .on_click(cx.listener(|v, _, _, _| v.windows_properties()))
+                .when(self.in_archive(), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties()))
                 .into_any_element(),
         );
         out
+    }
+
+    fn render_web_shortcut(&self, p: &Palette) -> Vec<AnyElement> {
+        match (&self.web_shortcut, &self.url_input) {
+            (Some(Ok(_)), Some(input)) => vec![card(p, vec![
+                h_flex().w_full().gap_3().items_center().py(px(4.)).text_sm()
+                    .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child("URL"))
+                    .child(text_field(p, input)).into_any_element()
+            ])],
+            (Some(Err(e)), _) => vec![card(p, vec![row(p, t!("Hata"), e.clone())])],
+            _ => vec![],
+        }
     }
 
     fn render_shortcut(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1218,7 +1491,7 @@ impl PropsView {
                     field(t!("Hedef"), &inp.target),
                     field(t!("Bağımsız değişkenler"), &inp.args),
                     field(t!("Başlangıç yeri"), &inp.dir),
-                    field(t!("Açıklama"), &inp.comment),
+                    field(t!("Yorum"), &inp.comment),
                     hotkey_row,
                     h_flex()
                         .w_full()
@@ -1461,7 +1734,7 @@ impl PropsView {
     }
 
     fn win_props_link(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        link_button(p, "win-props2", L::ExternalLink, t!("Windows özellikleri…")).on_click(cx.listener(|v, _, _, _| v.windows_properties())).into_any_element()
+        link_button(p, "win-props2", L::ExternalLink, t!("Windows özellikleri…")).when(self.in_archive(), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties())).into_any_element()
     }
 
     fn render_details(&self, p: &Palette) -> Vec<AnyElement> {
@@ -1672,6 +1945,12 @@ impl PropsView {
 /// Everything the window shows about one item, read on a background thread.
 fn load_one(p: &Path) -> Loaded {
     let mut l = Loaded::default();
+    // an item inside an archive has no file of its own: what the archive says about it (size, dates), nothing read from the disk
+    // (issue 1271: an error in a zip, an empty window in a 7z)
+    if let Some((archive, inner)) = crate::archive_view::split_inside(p) {
+        l.info = Some(archive_item_info(&archive, &inner));
+        return l;
+    }
     let info = rf_win::fileinfo::info(p).map_err(|e| e.to_string());
     let is_dir = info.as_ref().is_ok_and(|i| i.is_dir);
     let is_file = info.as_ref().is_ok_and(|i| !i.is_dir);
@@ -1701,6 +1980,9 @@ fn load_one(p: &Path) -> Loaded {
         if signable(p) {
             l.signatures = rf_win::signature::read(p);
         }
+        if ext_of(p) == "url" {
+            l.web_shortcut = Some(rf_win::internet_shortcut::read(p));
+        }
         if ext_of(p) == "lnk" {
             l.link = rf_win::shortcut::details(p).ok();
         }
@@ -1717,6 +1999,24 @@ fn load_one(p: &Path) -> Loaded {
     }
     l.info = Some(info);
     l
+}
+
+/// The Properties of `inner` in `archive`, from the archive's own listing of the folder that holds it.
+fn archive_item_info(archive: &Path, inner: &Path) -> Result<Info, String> {
+    let parent = inner.parent().unwrap_or(Path::new(""));
+    let name = inner.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let entries = crate::archive_view::list_inside(archive, parent).map_err(|e| e.to_string())?;
+    let e = entries.into_iter().find(|e| *e.name == *name).ok_or_else(|| t!("Arşivde bulunamadı").to_string())?;
+    Ok(Info {
+        is_dir: e.is_dir(),
+        size: e.size,
+        size_on_disk: None,
+        created_ms: e.created_ms,
+        modified_ms: e.modified_ms,
+        accessed_ms: 0,
+        attrs: 0,
+        opens_with: None,
+    })
 }
 
 /// WinVerifyTrust's reason (English, from rf_win::signature) in the UI language.
@@ -1787,27 +2087,62 @@ fn group(n: u64) -> String {
 }
 
 fn row(p: &Palette, k: &'static str, v: String) -> AnyElement {
+    let group = SharedString::from(format!("prop-row-{k}-{v}"));
     h_flex()
+        .group(group.clone())
         .w_full()
         .gap_3()
         .items_start()
         .py(px(7.))
         .text_sm()
-        .child(div().w(px(150.)).flex_shrink_0().text_color(p.text_secondary).child(k))
+        .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child(k))
+        .child(value_cell(p, group, v))
+        .into_any_element()
+}
+
+/// A row's value with a copy button beside it, shown while the pointer is on the row: the window's texts cannot be selected, and
+/// Explorer's can (a request on Discord, 2026-11-23).
+fn value_cell(p: &Palette, group: SharedString, v: String) -> AnyElement {
+    let copy = v.clone();
+    let id = ElementId::Name(SharedString::from(format!("{group}-copy")));
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_2()
+        .items_start()
         .child(div().flex_1().min_w_0().child(v))
+        .when(!copy.trim().is_empty(), |d| {
+            d.child(
+                div()
+                    .id(id)
+                    .flex_shrink_0()
+                    .p(px(3.))
+                    .rounded(theme::RADIUS_SM)
+                    .cursor_pointer()
+                    .text_color(p.text_secondary)
+                    .invisible()
+                    .group_hover(group, |s| s.visible())
+                    .hover(|s| s.bg(p.hover))
+                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Kopyala")).build(w, cx))
+                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))
+                    .child(Icon::new(L::Copy).size(px(13.))),
+            )
+        })
         .into_any_element()
 }
 
 /// [`row`] with a name that is data (a stream's name), not one of our texts.
 fn row_dyn(p: &Palette, k: String, v: String) -> AnyElement {
+    let group = SharedString::from(format!("prop-row-{k}-{v}"));
     h_flex()
+        .group(group.clone())
         .w_full()
         .gap_3()
         .items_start()
         .py(px(7.))
         .text_sm()
-        .child(div().w(px(150.)).flex_shrink_0().overflow_hidden().text_ellipsis().text_color(p.text_secondary).child(k))
-        .child(div().flex_1().min_w_0().child(v))
+        .child(div().w(px(130.)).flex_shrink_0().overflow_hidden().text_ellipsis().text_color(p.text_secondary).child(k))
+        .child(value_cell(p, group, v))
         .into_any_element()
 }
 
@@ -1819,7 +2154,7 @@ fn row_with(p: &Palette, k: &'static str, v: String, action: AnyElement) -> AnyE
         .items_center()
         .py(px(5.))
         .text_sm()
-        .child(div().w(px(150.)).flex_shrink_0().text_color(p.text_secondary).child(k))
+        .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child(k))
         .child(div().flex_1().min_w_0().child(v))
         .child(action)
         .into_any_element()
@@ -1854,20 +2189,8 @@ fn link_button(p: &Palette, id: &'static str, icon: L, label: &'static str) -> S
         .child(label)
 }
 
-fn text_field(p: &Palette, input: &Entity<InputState>) -> AnyElement {
-    div()
-        .flex_1()
-        .min_w_0()
-        .h(px(30.))
-        .px_2()
-        .flex()
-        .items_center()
-        .rounded(theme::RADIUS_SM)
-        .bg(p.content_bg)
-        .border_1()
-        .border_color(p.border)
-        .child(Input::new(input).appearance(false))
-        .into_any_element()
+fn text_field(_p: &Palette, input: &Entity<InputState>) -> AnyElement {
+    div().flex_1().min_w_0().child(crate::text_menu::input(input)).into_any_element()
 }
 
 /// The drive a file or folder is on: which one, and how much of it is free, with a bar like the drive's own page.
@@ -1904,15 +2227,22 @@ fn host_drive_card(d: &rf_win::drives::Drive, p: &Palette) -> AnyElement {
 }
 
 fn card(p: &Palette, rows: Vec<AnyElement>) -> AnyElement {
+    let mut children = Vec::with_capacity(rows.len() * 2);
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            children.push(div().w_full().h(px(1.)).bg(p.divider).into_any_element());
+        }
+        children.push(r);
+    }
     v_flex()
         .w_full()
         .px_4()
-        .py_2()
+        .py_1()
         .rounded(theme::RADIUS)
         .bg(p.card_bg)
         .border_1()
         .border_color(p.border)
-        .children(rows)
+        .children(children)
         .into_any_element()
 }
 
@@ -1964,7 +2294,7 @@ impl Render for PropsView {
             }
         }
         let title = match (self.single(), &self.drive) {
-            (_, Some(d)) => format!("{} — {}", d.display_name(), t!("Özellikler")),
+            (_, Some(d)) => format!("{} — {}", crate::places::drive_name(d), t!("Özellikler")),
             (Some(path), None) => format!("{} — {}", file_name(path), t!("Özellikler")),
             (None, None) => format!("{} — {}", crate::i18n::items(self.paths.len()), t!("Özellikler")),
         };
@@ -1986,52 +2316,73 @@ impl Render for PropsView {
             (None, None) => Icon::new(if self.paths.len() > 1 { L::Files } else { L::File }).size(px(40.)).text_color(p.text_secondary).into_any_element(),
         };
         let name: AnyElement = match (&self.name, &self.drive) {
-            (_, Some(d)) => div().flex_1().min_w_0().text_base().font_weight(FontWeight::SEMIBOLD).child(d.display_name()).into_any_element(),
+            (_, Some(d)) => div().flex_1().min_w_0().text_base().font_weight(FontWeight::SEMIBOLD).child(crate::places::drive_name(d)).into_any_element(),
             (Some(n), None) => text_field(&p, n),
             (None, None) => div().flex_1().min_w_0().text_base().font_weight(FontWeight::SEMIBOLD).child(crate::i18n::items(self.paths.len())).into_any_element(),
         };
 
         // tabs (they wrap onto a second row when many, as Windows' do)
         let pages = self.pages();
+        if let Some(start) = self.start_page.filter(|s| pages.iter().any(|(pg, _)| pg == s)) {
+            self.page = start;
+            self.start_page = None;
+        }
         if !pages.iter().any(|(pg, _)| *pg == self.page) {
             self.page = Page::General;
         }
-        let mut tabs = h_flex().flex_wrap().p(px(2.)).gap(px(2.)).rounded(theme::RADIUS_SM).bg(p.content_bg).border_1().border_color(p.border);
         let show_tabs = pages.len() > 1;
-        for (pg, label) in pages {
+        let tab_btn = |pg: Page, label: &'static str| {
             let on = pg == self.page;
-            tabs = tabs.child(
-                div()
-                    .id(label)
-                    .flex_grow(1.)
-                    .h(px(28.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .text_sm()
-                    .when(on, |d| d.bg(p.card_bg).shadow_sm().font_weight(FontWeight::MEDIUM))
-                    .when(!on, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
-                    .child(label)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.page = pg;
-                        match pg {
-                            Page::Hashes if v.hash.is_none() => {
-                                let path = v.paths[0].clone();
-                                v.hash = Some(cx.new(|cx| crate::hash_panel::HashPanel::new(path, cx)));
-                            }
-                            Page::Security | Page::Details => v.load_security(cx),
-                            _ => {}
+            div()
+                .id(label)
+                .flex_1()
+                .h(px(32.))
+                .px_2()
+                .whitespace_nowrap()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .border_b_2()
+                .when(on, |d| d.border_color(p.accent).text_color(p.text).font_weight(FontWeight::SEMIBOLD))
+                .when(!on, |d| d.border_color(gpui_kit::transparent_black()).text_color(p.text_secondary).hover(|s| s.text_color(p.text)))
+                .child(label)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.page = pg;
+                    match pg {
+                        Page::Hashes if v.hash.is_none() => {
+                            let path = v.paths[0].clone();
+                            v.hash = Some(cx.new(|cx| crate::hash_panel::HashPanel::new(path, cx)));
                         }
-                        cx.notify();
-                    })),
-            );
-        }
+                        Page::Security | Page::Details => v.load_security(cx),
+                        _ => {}
+                    }
+                    cx.notify();
+                }))
+        };
+        let split_rows = pages.len() > 5 && f32::from(window.viewport_size().width) < 600.;
+        let tabs = if split_rows {
+            let mid = pages.len().div_ceil(2);
+            let (top, bottom) = pages.split_at(mid);
+            v_flex()
+                .w_full()
+                .child(h_flex().w_full().gap_1().border_b_1().border_color(p.divider).children(top.iter().map(|&(pg, l)| tab_btn(pg, l))))
+                .child(h_flex().w_full().gap_1().border_b_1().border_color(p.divider).children(bottom.iter().map(|&(pg, l)| tab_btn(pg, l))))
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .gap_1()
+                .border_b_1()
+                .border_color(p.divider)
+                .children(pages.iter().map(|&(pg, l)| tab_btn(pg, l)))
+                .into_any_element()
+        };
 
         let body: Vec<AnyElement> = match self.page {
             Page::General => self.render_general(&p, cx),
             Page::Shortcut => self.render_shortcut(&p, cx),
+            Page::WebShortcut => self.render_web_shortcut(&p),
             Page::Compat => self.render_compat(&p, cx),
             Page::Security => self.render_security(&p, cx),
             Page::Details => self.render_details(&p),
@@ -2090,16 +2441,23 @@ impl Render for PropsView {
             )
             .child(
                 v_flex()
+                    .flex_shrink_0()
+                    .px_5()
+                    .pt_2()
+                    .pb_3()
+                    .gap_3()
+                    .child(h_flex().gap_3().items_center().child(div().size(px(48.)).flex_shrink_0().flex().items_center().justify_center().child(icon)).child(name))
+                    .when(show_tabs, |d| d.child(tabs)),
+            )
+            .child(
+                v_flex()
                     .id("props-body")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .px_5()
-                    .pt_2()
                     .pb_4()
                     .gap_4()
-                    .child(h_flex().gap_3().items_center().child(div().size(px(48.)).flex_shrink_0().flex().items_center().justify_center().child(icon)).child(name))
-                    .when(show_tabs, |d| d.child(tabs))
                     .children(body),
             )
             .child(
@@ -2144,7 +2502,7 @@ mod tests {
 
     #[test]
     fn attribute_tristates_merge() {
-        let mut acc = [None; 6];
+        let mut acc = [None; 7];
         merge_attrs(&mut acc, READONLY | ARCHIVE, true);
         merge_attrs(&mut acc, ARCHIVE | NOT_INDEXED, false);
         // read-only mixed, hidden off, archive on, indexed mixed
@@ -2155,6 +2513,23 @@ mod tests {
         assert!(a.changed());
         a.commit();
         assert!(!a.changed());
+    }
+
+    #[test]
+    fn system_attribute_is_independent_and_tracks_mixed_selections() {
+        let mut acc = [None; 7];
+        merge_attrs(&mut acc, super::SYSTEM, true);
+        merge_attrs(&mut acc, super::SYSTEM | super::HIDDEN, false);
+        assert_eq!(acc[6], Some(true));
+        assert_eq!(acc[1], None);
+        let mut a = attrs_from(acc);
+        a.system.toggle();
+        assert!(a.changed());
+        assert!(!a.hidden.changed());
+        a.commit();
+        assert!(!a.changed());
+        merge_attrs(&mut acc, 0, false);
+        assert_eq!(acc[6], None);
     }
 
     #[test]

@@ -158,6 +158,7 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
         return;
     };
     let dark = req.glass.borrow().dark();
+    let vertical = host::vertical(cx);
     let anchor_x = req.anchor_x.round() as i32;
     let serial = {
         let was_open = cx.try_global::<MenuHost>().is_some_and(|h| h.open);
@@ -173,7 +174,7 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
         p.opened_at = Some(Instant::now());
         p.been_front = false;
         p.mouse_was_down = geo::any_button_down();
-        p.basis = Some(Basis { scale, work, glass_top: glass.top });
+        p.basis = Some(Basis { scale, work, glass_top: if vertical { glass.left } else { glass.top } });
         p.anchor_x = anchor_x;
         p.serial
     };
@@ -186,7 +187,7 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
             (model::WIDTH, v.height())
         })
         .unwrap_or((model::WIDTH, 160.0));
-    let rect = place::above_icon(anchor_x, glass.top, size, scale, host::size_on(host::active(cx), cx), work);
+    let rect = if vertical { place::beside_icon(anchor_x, glass.left, size, scale, host::size_on(host::active(cx), cx), work) } else { place::above_icon(anchor_x, glass.top, size, scale, host::size_on(host::active(cx), cx), work) };
     host_g(cx).rect = rect;
     // show, bring to the front, then glass (in this order: the engine attaches to a window that is on the screen)
     cx.spawn(async move |cx| {
@@ -238,14 +239,14 @@ fn sections_arrived(serial: u64, sections: Vec<Section>, cx: &mut App) {
     let (basis, anchor_x) = (h.basis, h.anchor_x);
     let Some(basis) = basis else { return };
     // (the room above the dock: a long jump list is cut to what fits, so that the fixed rows at the bottom are never cut off)
-    let room = place::room_above(basis.glass_top, basis.scale, host::size_on(host::active(cx), cx), basis.work);
+    let room = if host::vertical(cx) { basis.work.height() as f32 / basis.scale } else { place::room_above(basis.glass_top, basis.scale, host::size_on(host::active(cx), cx), basis.work) };
     let Ok(height) = handle.update(cx, |v, _, cx| {
         v.set_sections(sections, room, cx);
         v.height()
     }) else {
         return;
     };
-    let rect = place::above_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work);
+    let rect = if host::vertical(cx) { place::beside_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work) } else { place::above_icon(anchor_x, basis.glass_top, (model::WIDTH, height), basis.scale, host::size_on(host::active(cx), cx), basis.work) };
     if cx.global::<MenuHost>().rect == rect {
         return;
     }
@@ -279,7 +280,7 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
         close(CloseCause::FullScreen, cx);
         return false;
     }
-    let now = popup_win::anchor_basis(cx).map(|(scale, work, glass)| Basis { scale, work, glass_top: glass.top });
+    let now = popup_win::anchor_basis(cx).map(|(scale, work, glass)| Basis { scale, work, glass_top: if host::vertical(cx) { glass.left } else { glass.top } });
     if then.is_some_and(|t| basis_changed(&t, now)) {
         close(CloseCause::LayoutChanged, cx);
         return false;
@@ -411,6 +412,8 @@ impl MenuView {
             None if on_disk => rf_win::dock::winmove::targets(&rf_win::dock::winmove::screens(), None),
             None => Vec::new(),
         };
+        // rustyfiles' Start: the app's pin there too, when Start is ours and the app is in its "All apps" (issue 174)
+        let fixed = model::with_start_row(fixed, super::start::dock_pin_state(&app, cx));
         let fixed = model::with_window_rows(fixed, &monitors);
         self.active = Some(Active { app, windows, jump, icon, display_name: None, menu: Menu::new(fixed), sections: Vec::new() });
         self.shown = true;
@@ -424,7 +427,7 @@ impl MenuView {
 
     fn on_shown(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.popup.is_none() && self.shown {
-            self.popup = Some(PopupGlass::start_panel(self.hwnd, dark));
+            self.popup = Some(PopupGlass::start_dock_panel(self.hwnd, dark));
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
         window.focus(&self.focus, cx);
@@ -572,7 +575,11 @@ impl MenuView {
             }
             RowId::Fixed(Fixed::Properties) => {
                 if let Some(file) = a.app.launch.as_ref().and_then(|l| l.file()).map(|p| p.to_path_buf()) {
-                    std::thread::spawn(move || {
+                    // On the shell's STA thread, as the file manager and the desktop open it (issue 1402): Windows' property sheet
+                    // stays tied to the thread that asked for it, and a thread that ended at once left only "The properties for
+                    // this item are not available" in a window titled Desktop (seen with a probe: the same file opened from such a
+                    // thread gave that box, from the STA thread its Properties).
+                    rf_win::sta::run(move |_| {
                         if let Err(e) = rf_win::shell::properties(&file) {
                             log::warn!("dock: the properties could not be opened: {e:#}");
                         }
@@ -581,6 +588,8 @@ impl MenuView {
             }
             RowId::Fixed(Fixed::Pin) => super::own_pins::set_pinned(a.app.clone(), true, cx),
             RowId::Fixed(Fixed::Unpin) => super::own_pins::set_pinned(a.app.clone(), false, cx),
+            RowId::Fixed(Fixed::PinStart) => super::start::pin_dock_app(a.app.clone(), true, cx),
+            RowId::Fixed(Fixed::UnpinStart) => super::start::pin_dock_app(a.app.clone(), false, cx),
             RowId::Fixed(Fixed::MoveToMonitor(number)) => {
                 // (the window used last, as "close window" takes it; moving sends the program messages: never on the UI thread)
                 if let Some(w) = a.windows.first().copied() {
@@ -764,6 +773,8 @@ fn fixed_label(f: Fixed, app_name: &str) -> (Option<L>, String) {
         Fixed::FitToScreen => (Some(L::Maximize2), t!("Ekrana sığdır").to_string()),
         Fixed::Pin => (Some(L::Pin), t!("Dock'a sabitle").to_string()),
         Fixed::Unpin => (Some(L::PinOff), t!("Dock'tan kaldır").to_string()),
+        Fixed::PinStart => (Some(L::Pin), t!("Başlat'a sabitle").to_string()),
+        Fixed::UnpinStart => (Some(L::PinOff), t!("Başlat'tan kaldır").to_string()),
         Fixed::CloseWindow => (Some(L::X), t!("Pencereyi kapat").to_string()),
         Fixed::CloseAll(n) => (Some(L::X), format!("{} ({n})", t!("Tüm pencereleri kapat"))),
         Fixed::EndTask => (Some(L::CircleSlash), t!("Görevi sonlandır").to_string()),
@@ -778,7 +789,7 @@ impl Render for MenuView {
         }
         let (pal, _) = host::frame_palette(&self.island, window);
         let dark = pal.mix < 0.5;
-        let fill = glass_watch::panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
+        let fill = glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
         let frame = match self.anim {
             Some((t, opening)) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
             None => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },

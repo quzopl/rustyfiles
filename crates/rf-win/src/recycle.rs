@@ -9,8 +9,8 @@ use windows::Win32::System::Variant::{PSTF_UTC, VARIANT, VariantToFileTime, Vari
 use windows::Win32::UI::Shell::{
     CMF_NORMAL, CMINVOKECOMMANDINFO, FOLDERID_RecycleBinFolder, IContextMenu, IEnumIDList, IShellFolder2,
     KF_FLAG_DEFAULT, SHBindToObject, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS,
-    SEE_MASK_FLAG_NO_UI, SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHGDN_FORPARSING, SHGDN_NORMAL,
-    SHGetKnownFolderIDList, SHQUERYRBINFO, SHQueryRecycleBinW, StrRetToBufW,
+    SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHGDN_FORPARSING, SHGDN_NORMAL,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, SHCreateShellItemArray, SHGetKnownFolderIDList, SHQUERYRBINFO, SHQueryRecycleBinW, StrRetToBufW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
 use windows::core::{GUID, PCSTR, PCWSTR, s};
@@ -190,6 +190,119 @@ pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
     }
     // the bin's verb runs the shell's file engine: with no shell window it would sit in its own progress window for ever
     refuse_without_shell(crate::engine_guard::Op::RestoreFromBin)?;
+    invoke_on(items, s!("undelete"))
+}
+
+/// What [`restore_moved`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Restored {
+    /// Put back where they were deleted from.
+    pub done: usize,
+    /// No longer in the bin (emptied, restored, or deleted for good meanwhile).
+    pub gone: usize,
+    /// Their old place is taken: left in the bin for the shell's restore, which asks what to do (original, item in the bin).
+    pub taken: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
+/// Puts items the app itself deleted back where they were, by moving each one's `$R` entry back to its old path and removing the
+/// `$I` record beside it: what the bin's "undelete" does, without the shell's engine. `pairs` are (original path, path in the bin), as
+/// the delete recorded them. Checked between items, `cancel` stops it.
+///
+/// Issue 571: the undo of a delete ran the shell's verb, which never came back when the items were no longer in the bin (it waited on
+/// something nobody saw), and Cancel could not reach into it; the Status Center showed the restore running for ever.
+pub fn restore_moved(pairs: &[(std::path::PathBuf, std::path::PathBuf)], cancel: &dyn Fn() -> bool) -> Restored {
+    let mut out = Restored::default();
+    for (orig, bin) in pairs {
+        if cancel() {
+            break;
+        }
+        if std::fs::symlink_metadata(bin).is_err() {
+            out.gone += 1;
+            continue;
+        }
+        if std::fs::symlink_metadata(orig).is_ok() {
+            out.taken.push((orig.clone(), bin.clone()));
+            continue;
+        }
+        if let Some(dir) = orig.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match std::fs::rename(bin, orig) {
+            Ok(()) => {
+                out.done += 1;
+                if let Some(info) = info_record_of(bin) {
+                    let _ = std::fs::remove_file(info);
+                }
+            }
+            // (another volume, a lock: the shell's restore may still manage it)
+            Err(e) => {
+                log::warn!("restore {}: {e}", orig.display());
+                out.taken.push((orig.clone(), bin.clone()));
+            }
+        }
+    }
+    if out.done > 0 {
+        // (the bin may be empty now: its icon and views are told, as after a fast recycle)
+        crate::fastrecycle::notify_bin();
+    }
+    out
+}
+
+/// The `$I` record of a bin entry `$R…` (same folder, same rest of the name).
+fn info_record_of(bin: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name = bin.file_name()?.to_string_lossy().into_owned();
+    let rest = name.strip_prefix("$R")?;
+    Some(bin.with_file_name(format!("$I{rest}")))
+}
+
+/// Cuts `items` to the clipboard with the bin's own "cut" verb, as Explorer's Ctrl+X in the bin does: a paste then restores them into
+/// the folder pasted into, under their own names, and the bin forgets them (a Discord request, 2026-11-29: "use Ctrl + X on a file or
+/// folder directly in the Recycle Bin, rather than having to restore it, locate it in its original folder, and then move it"). The
+/// paste must be the shell's too (`ctxmenu::invoke_verb` "paste" on the folder): the clipboard holds the bin's `$R` names.
+pub fn cut(items: &[RecycleItem]) -> anyhow::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    invoke_on(items, s!("cut"))
+}
+
+/// The bin's own data object for its items whose keys (`rf_core::recycle_bin::key_of` of the parsing path) are `keys`: what File
+/// Explorer drags out of the bin. Dropped on a folder it restores the items there under their own names; its file list (`CF_HDROP`)
+/// holds their `$R` names, which is all a window that only reads paths sees (ours: [`drop_into`]).
+fn data_object(keys: &[String]) -> anyhow::Result<windows::Win32::System::Com::IDataObject> {
+    let folder = bin_folder()?;
+    let found = find_by_keys(&folder, keys)?;
+    anyhow::ensure!(!found.is_empty(), crate::tr::tr("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı"));
+    let raw: Vec<*const ITEMIDLIST> = found.iter().map(|p| p.0 as *const _).collect();
+    Ok(unsafe { folder.GetUIObjectOf(HWND::default(), &raw, None)? })
+}
+
+/// Drags items of the bin out of the app, as File Explorer drags them out of its bin (issue 1817: "Cannot drag files from Recycle
+/// Bin to another folder"): let go over a folder, they are restored there under their own names. A move only, as Explorer's bin
+/// allows. Runs the modal drag on the calling thread, the drag thread (`sta::run_drag`), like `dnd::drag_out`.
+pub fn drag_out(owner: HWND, ui_thread: u32, keys: &[String]) -> anyhow::Result<windows::Win32::System::Ole::DROPEFFECT> {
+    let data = data_object(keys)?;
+    crate::dnd::drag_data(owner, ui_thread, data, windows::Win32::System::Ole::DROPEFFECT_MOVE)
+}
+
+/// Items of the bin dropped on one of our windows, given as the `$R` paths of the drop's file list: the bin's own data object for
+/// them is dropped on `dir` with the shell, which restores them there under their own names. Moving the `$R` paths with our own
+/// engine would leave them named `$R…` and leave their `$I` records in the bin. Call on the shell STA thread (`sta::run`).
+pub fn drop_into(owner: HWND, dir: &std::path::Path, bin_paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
+    // (the shell's file engine does the move: with no shell window it would sit in its own progress window for ever)
+    refuse_without_shell(crate::engine_guard::Op::RestoreFromBin)?;
+    let keys: Vec<String> = bin_paths.iter().map(|p| rf_core::recycle_bin::key_of(&p.to_string_lossy())).collect();
+    let data = data_object(&keys)?;
+    crate::sendto::drop_data(owner, dir, &data, windows::Win32::System::Ole::DROPEFFECT_MOVE)
+}
+
+/// Whether `path` lies inside a Recycle Bin (`X:\$Recycle.Bin\...`): what the bin's "cut" puts on the clipboard.
+pub fn in_bin(path: &std::path::Path) -> bool {
+    path.to_string_lossy().to_lowercase().contains("\\$recycle.bin\\")
+}
+
+/// Invokes the bin's verb `verb` on the items of the bin that are `items`.
+fn invoke_on(items: &[RecycleItem], verb: PCSTR) -> anyhow::Result<()> {
     let folder = bin_folder()?;
     let wanted: Vec<String> = items.iter().map(|i| i.parsing_path.to_lowercase()).collect();
     // Keep the matching pidls alive past enumeration.
@@ -211,7 +324,7 @@ pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
                 }
             }
         }
-        anyhow::ensure!(!found.is_empty(), "Öğeler Geri Dönüşüm Kutusu'nda bulunamadı");
+        anyhow::ensure!(!found.is_empty(), crate::tr::tr("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı"));
         let raw: Vec<*const ITEMIDLIST> = found.iter().map(|p| p.0 as *const _).collect();
         let cm: IContextMenu = folder.GetUIObjectOf(HWND::default(), &raw, None)?;
         let menu = CreatePopupMenu()?;
@@ -219,7 +332,7 @@ pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
             cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL).ok()?;
             let info = CMINVOKECOMMANDINFO {
                 cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
-                lpVerb: PCSTR(s!("undelete").as_ptr()),
+                lpVerb: verb,
                 nShow: SW_SHOWNORMAL.0,
                 ..Default::default()
             };
@@ -257,39 +370,36 @@ fn find_by_keys(folder: &IShellFolder2, wanted: &[String]) -> anyhow::Result<Vec
     Ok(found)
 }
 
-/// Deletes exactly the items whose keys are given, for good, by invoking the bin's own "delete" verb on their ID lists
-/// (the same route as [`restore`] takes with "undelete"). The verb is the bin's, so it removes the item's `$R` data and `$I`
-/// record together, and its scope is the list of ID lists handed to `GetUIObjectOf`, which are only those found by key.
-/// No keys, or none found: an error, nothing is invoked. NOT RUN against a real bin by the author; see docs/design/recycle-bin.md.
+/// Deletes exactly the items whose keys are given, for good: the shell's file engine deletes the bin's own items (built from the
+/// bin's ID list and theirs), so the item's `$R` data and `$I` record go together, and its scope is only the items found by key.
+/// No keys, or none found: an error, nothing is deleted.
 pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(!keys.is_empty(), "no items to delete");
     refuse_without_shell(crate::engine_guard::Op::DeleteFromBin)?;
     let folder = bin_folder()?;
     let found = find_by_keys(&folder, keys)?;
-    anyhow::ensure!(!found.is_empty(), "Öğeler Geri Dönüşüm Kutusu'nda bulunamadı");
+    anyhow::ensure!(!found.is_empty(), crate::tr::tr("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı"));
     anyhow::ensure!(found.len() <= keys.len(), "more items matched than were asked for");
-    unsafe {
-        let raw: Vec<*const ITEMIDLIST> = found.iter().map(|p| p.0 as *const _).collect();
-        let cm: IContextMenu = folder.GetUIObjectOf(HWND::default(), &raw, None)?;
-        let menu = CreatePopupMenu()?;
-        let res = (|| -> anyhow::Result<()> {
-            cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL).ok()?;
-            let info = CMINVOKECOMMANDINFO {
-                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
-                // our own dialog has asked already: the shell is not to ask again (CMIC_MASK_FLAG_NO_UI is SEE_MASK_FLAG_NO_UI).
-                // How the bin's verb treats this flag is NOT known (skip its question, or refuse because it cannot ask): with
-                // RUSTYFILES_BIN_DELETE_SHELL_UI=1 the flag is left out, so that the first live run can try both without a rebuild.
-                fMask: if std::env::var_os("RUSTYFILES_BIN_DELETE_SHELL_UI").is_some_and(|v| v == "1") { 0 } else { SEE_MASK_FLAG_NO_UI },
-                lpVerb: PCSTR(s!("delete").as_ptr()),
-                nShow: SW_SHOWNORMAL.0,
-                ..Default::default()
-            };
-            cm.InvokeCommand(&info)?;
-            Ok(())
-        })();
-        let _ = DestroyMenu(menu);
-        res
-    }
+    // Through the shell's file engine, told not to ask: our own dialog has asked already. The bin's "delete" verb asked again in a
+    // window of its own whatever the flags said (seen 2026-12-03: SEE_MASK_FLAG_NO_UI did not keep it away), with no owner, so it
+    // could open behind rustyfiles and look like an empty, frozen dialog (issue 870). The engine's progress belongs to our window.
+    let aborted = unsafe {
+        let root = Pidl(SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None)?);
+        let children: Vec<*const ITEMIDLIST> = found.iter().map(|p| p.0 as *const _).collect();
+        let items = SHCreateShellItemArray(Some(root.0), None, Some(&children))?;
+        let op = crate::fileops::new_op(FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0)?;
+        op.DeleteItems(&items)?;
+        op.PerformOperations()?;
+        op.GetAnyOperationsAborted()?.as_bool()
+    };
+    finish_delete_items(aborted, crate::fastrecycle::notify_bin)
+}
+
+fn finish_delete_items(aborted: bool, notify: impl FnOnce()) -> anyhow::Result<()> {
+    // Deleting bin items through IFileOperation does not update the shell's Recycle Bin icon state on its own (issue 1844).
+    notify();
+    anyhow::ensure!(!aborted, "the deletion was cancelled");
+    Ok(())
 }
 
 /// [`rf_core::recycle_bin::BinBackend`] on the real bin. Both calls go through the shell thread ([`crate::sta::call`]).
@@ -328,6 +438,137 @@ pub fn info() -> anyhow::Result<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Items of the bin dropped on a folder (issue 1817), as a drop on one of our windows hands them over (their `$R` paths): they
+    /// arrive there under their own names and leave the bin. Changes the user's bin (one file of this test goes in and out), so it
+    /// runs only when asked: `cargo test -p rf-win --lib dropped_from_the_bin -- --ignored`.
+    #[test]
+    #[ignore]
+    fn dropped_from_the_bin_on_a_folder_it_is_restored_there() {
+        let root = std::env::temp_dir().join(format!("rf-bindrop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to) = (root.join("from"), root.join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        let name = format!("rf-bindrop-{}.txt", std::process::id());
+        std::fs::write(from.join(&name), b"drop me").unwrap();
+        crate::fileops::delete(&[from.join(&name)], false).unwrap();
+        let item = list().unwrap().into_iter().find(|i| i.name == name).expect("the file is in the bin");
+        let bin_path = std::path::PathBuf::from(&item.parsing_path);
+        let dir = to.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::sta::run(move |owner| {
+            let _ = tx.send(drop_into(owner, &dir, &[bin_path]).map_err(|e| format!("{e:#}")));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap().unwrap();
+        let arrived = to.join(&name);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !arrived.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(std::fs::read(&arrived).ok().as_deref(), Some(&b"drop me"[..]), "restored under its own name");
+        assert!(!list().unwrap().iter().any(|i| i.name == name), "it left the bin");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Cut in the bin, paste into a folder: the item arrives there under its own name and leaves the bin. Changes the user's bin
+    /// (one file of this test goes in and out), so it runs only when asked: `cargo test -p rf-win --lib cut_from_the_bin -- --ignored`.
+    #[test]
+    #[ignore]
+    fn cut_from_the_bin_and_paste_restores_it_there() {
+        let root = std::env::temp_dir().join(format!("rf-bincut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to) = (root.join("from"), root.join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        let name = format!("rf-bincut-{}.txt", std::process::id());
+        std::fs::write(from.join(&name), b"cut me").unwrap();
+        crate::fileops::delete(&[from.join(&name)], false).unwrap();
+        let item = list().unwrap().into_iter().find(|i| i.name == name).expect("the file is in the bin");
+        // (on the shell thread, as the app does: the clipboard wants a thread that pumps messages)
+        let (ctx, crx) = std::sync::mpsc::channel();
+        crate::sta::run(move |_| {
+            let _ = ctx.send(cut(&[item]).map_err(|e| format!("{e:#}")));
+        });
+        crx.recv_timeout(std::time::Duration::from_secs(20)).unwrap().unwrap();
+        let target = crate::ctxmenu::ShellTarget::Background(to.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::sta::run(move |owner| {
+            let _ = tx.send(crate::ctxmenu::invoke_verb(owner, &target, "paste", (0, 0)).map_err(|e| format!("{e:#}")));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap().unwrap();
+        let landed = to.join(&name);
+        for _ in 0..50 {
+            if landed.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(landed.exists(), "pasted under its own name");
+        assert_eq!(std::fs::read(&landed).unwrap(), b"cut me");
+        assert!(!list().unwrap().iter().any(|i| i.name == name), "gone from the bin");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Hundreds of items deleted from the bin as the page does, with no second question from the shell (issue 870: the verb asked
+    /// again and waited for a click; this route ends in well under a second). Changes the user's bin (its own files go in and out),
+    /// so it runs only when asked: `cargo test -p rf-win --lib many_deleted_from_the_bin -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn many_deleted_from_the_bin_at_once() {
+        let root = std::env::temp_dir().join(format!("rf-binmany-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let tag = format!("rf-binmany-{}-", std::process::id());
+        let files: Vec<std::path::PathBuf> = (0..300).map(|i| root.join(format!("{tag}{i}.txt"))).collect();
+        for f in &files {
+            std::fs::write(f, b"x").unwrap();
+        }
+        crate::fileops::delete(&files, false).unwrap();
+        let all = list().unwrap();
+        let keys: Vec<String> = all.iter().filter(|i| i.name.starts_with(&tag)).map(|i| rf_core::recycle_bin::key_of(&i.parsing_path)).collect();
+        eprintln!("{} in the bin, {} of them ours; deleting", all.len(), keys.len());
+        let t = std::time::Instant::now();
+        let r = rf_core::recycle_bin::BinBackend::delete_keys(&ShellBin, &keys);
+        eprintln!("delete_keys: {r:?} after {:?}", t.elapsed());
+        let after = list().unwrap();
+        eprintln!("{} in the bin after", after.len());
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(after.iter().filter(|i| i.name.starts_with(&tag)).count(), 0);
+    }
+
+    #[test]
+    fn items_are_put_back_without_the_shell_and_missing_ones_are_counted() {
+        let root = std::env::temp_dir().join(format!("rf-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // one in the bin with its record, one gone, one whose old place is taken, one into a folder that is gone too
+        std::fs::write(bin.join("$RA1.txt"), b"a").unwrap();
+        std::fs::write(bin.join("$IA1.txt"), b"info").unwrap();
+        std::fs::write(bin.join("$RC3.txt"), b"c").unwrap();
+        std::fs::create_dir_all(root.join("here")).unwrap();
+        std::fs::write(root.join("here").join("c.txt"), b"new c").unwrap();
+        std::fs::write(bin.join("$RD4.txt"), b"d").unwrap();
+        let pairs = vec![
+            (root.join("here").join("a.txt"), bin.join("$RA1.txt")),
+            (root.join("here").join("b.txt"), bin.join("$RB2.txt")),
+            (root.join("here").join("c.txt"), bin.join("$RC3.txt")),
+            (root.join("gone").join("d.txt"), bin.join("$RD4.txt")),
+        ];
+        let r = restore_moved(&pairs, &|| false);
+        assert_eq!((r.done, r.gone), (2, 1));
+        assert_eq!(r.taken, vec![(root.join("here").join("c.txt"), bin.join("$RC3.txt"))]);
+        assert_eq!(std::fs::read(root.join("here").join("a.txt")).unwrap(), b"a");
+        assert!(!bin.join("$IA1.txt").exists(), "the record goes with it");
+        assert_eq!(std::fs::read(root.join("gone").join("d.txt")).unwrap(), b"d", "its folder is made again");
+        assert_eq!(std::fs::read(root.join("here").join("c.txt")).unwrap(), b"new c", "a taken place is left alone");
+        // cancelled before the first item: nothing moves
+        std::fs::write(bin.join("$RE5.txt"), b"e").unwrap();
+        let r = restore_moved(&[(root.join("here").join("e.txt"), bin.join("$RE5.txt"))], &|| true);
+        assert_eq!(r, Restored::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn info_works() {
@@ -369,5 +610,17 @@ mod tests {
         assert_eq!(e.downcast_ref::<NoShellEngine>().map(|n| n.op), Some(Op::RestoreFromBin));
         let e = with_no_shell(|| delete_by_keys(&["no-such-key".to_string()])).expect_err("refused");
         assert_eq!(e.downcast_ref::<NoShellEngine>().map(|n| n.op), Some(Op::DeleteFromBin));
+    }
+
+    #[test]
+    fn permanent_bin_delete_notifies_shell_icon_on_completion_or_partial_abort() {
+        let mut notified = false;
+        super::finish_delete_items(false, || notified = true).unwrap();
+        assert!(notified);
+
+        let mut aborted_notified = false;
+        let err = super::finish_delete_items(true, || aborted_notified = true).expect_err("aborted returns error");
+        assert!(err.to_string().contains("cancelled"));
+        assert!(aborted_notified);
     }
 }

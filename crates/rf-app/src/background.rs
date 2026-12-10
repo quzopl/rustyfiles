@@ -16,6 +16,12 @@ static TRAY_ON: AtomicBool = AtomicBool::new(false);
 /// Operations shorter than this never notify.
 const NOTIFY_AFTER: Duration = Duration::from_secs(10);
 
+/// The argument of the start at sign-in (`rf_win::dialogs::set_start_with_windows`): the app starts with no window. What runs in the
+/// background starts as at any start (the Dock, DirectLook, the update check, the tray icon when the setting has it); the first window
+/// comes when the user opens rustyfiles, at once, since the process is already there. A start like this while rustyfiles already runs
+/// only greets it (`search_pipe::START_MSG`, which opens nothing).
+pub const START_ARG: &str = "--background";
+
 pub fn quitting() -> bool {
     QUITTING.load(Ordering::Relaxed)
 }
@@ -42,6 +48,22 @@ pub fn side_process() -> bool {
     DIRECTLOOK_PROCESS.load(Ordering::Relaxed) || DOCK_PROCESS.load(Ordering::Relaxed)
 }
 
+/// Settings changed: Explorer windows that other programs open are taken over while the setting is on (issue 37). Only the file
+/// manager's own process watches (not the Dock's, DirectLook's or an Open / Save window's); a window taken over is shown by
+/// starting this program with its place, which a running copy receives.
+pub fn sync_explorer_catch(on: bool) {
+    if side_process() || std::env::args().nth(1).as_deref() == Some("--pick") {
+        return;
+    }
+    rf_win::explorer_catch::set(on, |c| {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Err(e) = std::process::Command::new(exe).args(rf_win::explorer_catch::args_for(&c)).spawn() {
+                log::warn!("explorer catch: {e}");
+            }
+        }
+    });
+}
+
 /// Settings changed: the tray icon is there exactly while background mode is on.
 pub fn sync_tray(on: bool) {
     if side_process() {
@@ -55,9 +77,24 @@ pub fn sync_tray(on: bool) {
     } else {
         rf_win::tray::hide();
     }
-    // One icon in the notification area: while ours is there, DirectLook leaves its own out
-    // (it reads this setting when told to reload; see look::app::tray_wanted).
-    crate::look::ipc::send(crate::look::ipc::Msg::Reload, false);
+    // One icon in the notification area: while ours is there DirectLook leaves its own out. That ours IS there it sees from this
+    // sign, not from the setting alone: with background mode on and rustyfiles quit (or never started) there was no icon at all,
+    // DirectLook's settings and its Quit out of reach. The sign goes with this process however it ends.
+    thread_local! {
+        static HERE: std::cell::RefCell<Option<rf_win::single_instance::Presence>> = const { std::cell::RefCell::new(None) };
+    }
+    HERE.with(|h| *h.borrow_mut() = on.then(|| rf_win::single_instance::announce(&tray_sign())).flatten());
+    if on {
+        // (a DirectLook that runs already shows its own: it looks again. Taking ours away needs no word, it waits on the sign.)
+        std::thread::spawn(|| {
+            let _ = rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Reload.encode());
+        });
+    }
+}
+
+/// The name of the sign "rustyfiles has its icon in the notification area" (see [`sync_tray`]).
+pub fn tray_sign() -> String {
+    format!("{}-tray", rf_win::single_instance::instance_name())
 }
 
 /// Routes tray clicks to the app (call once at startup).
@@ -93,27 +130,59 @@ fn on_tray(e: rf_win::tray::TrayEvent, cx: &mut App) {
         TrayEvent::Settings => {
             crate::workspace::show_settings(cx);
         }
-        TrayEvent::Quit => {
-            QUITTING.store(true, Ordering::Relaxed);
-            crate::workspace::save_all_sessions(cx);
-            let windows = cx.windows();
-            if !crate::workspace::any_main_window(cx) {
-                crate::quit_when_idle(cx);
-            }
-            for w in windows {
-                let _ = w.update(cx, |_, window, _| window.remove_window());
-            }
-        }
+        TrayEvent::Quit => quit_all(cx),
     }
 }
 
-/// An operation ended: notify when it was long and rustyfiles is not in front.
+/// "Çıkış" (the tray icon's, the toolbar's "..." menu's and the dock's, issue 410): the sessions are saved and every window closes, so
+/// the process ends whatever keeps it running otherwise (background mode). The Dock and DirectLook, processes of their own, are told
+/// to end too (the reporter on 1.0.3: "clicking Exit only closes the file explorer window. The Dock and other background processes
+/// continue running"); the next start of rustyfiles brings the Dock back, its switch is left as it is. NOT the Dock while there is no
+/// Explorer: it is the taskbar then, and quitting the file manager must not take the taskbar away.
+pub fn quit_all(cx: &mut App) {
+    QUITTING.store(true, Ordering::Relaxed);
+    if rf_win::engine_guard::shell_present() {
+        crate::dock::control::stop_now();
+    }
+    // (sent here and now, not from a thread of its own: this process is about to end). Not when DirectLook has work of its own, the
+    // Space key in Explorer and on the desktop (issue 681: after an Exit, Space in Explorer no longer worked until the next sign-in).
+    if !crate::look::config::LookSettings::load().stays_alone() {
+        rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
+    }
+    crate::workspace::save_all_sessions(cx);
+    let windows = cx.windows();
+    if !crate::workspace::any_main_window(cx) {
+        crate::quit_when_idle(cx);
+    }
+    for w in windows {
+        let _ = w.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+/// An operation ended: notify when it was long and rustyfiles is not in front, and give a sound when it was long, if so set.
 pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
-    if !cx.global::<crate::settings::Settings>().notify_long_ops {
+    let (notify, sound) = {
+        let s = cx.global::<crate::settings::Settings>();
+        (s.notify_long_ops, s.sound_long_ops)
+    };
+    if !notify && !sound {
         return;
     }
     let Some((title, phase, took)) = ops.read(cx).summary(id) else { return };
-    if took < NOTIFY_AFTER || rf_win::window::app_in_front() {
+    if took < NOTIFY_AFTER {
+        return;
+    }
+    let toast = notify && !rf_win::window::app_in_front();
+    // a chime as the copy ends, in front or not (discussion 929: "like in TeraCopy"); Windows' own sounds, as the user set them. Not
+    // with the notification, which sounds itself.
+    if sound && !toast {
+        match phase {
+            OpPhase::Done => rf_win::sound::notify(),
+            OpPhase::Failed(_) => rf_win::sound::error(),
+            OpPhase::Cancelled | OpPhase::Running => {}
+        }
+    }
+    if !toast {
         return;
     }
     let (head, body) = match phase {

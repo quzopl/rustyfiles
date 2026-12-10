@@ -80,6 +80,18 @@ pub fn other_window_at_cursor(own: isize) -> bool {
     !root.0.is_null() && root != own_root && root.0 as isize != own
 }
 
+/// The top-level window at the point (`x`, `y`) of `own`'s client area (device px, may lie outside it), and that point on the screen.
+pub fn root_window_at(own: isize, x: i32, y: i32) -> Option<(isize, (i32, i32))> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+    let mut pt = POINT { x, y };
+    unsafe { ClientToScreen(HWND(own as *mut _), &mut pt) }.ok().ok()?;
+    let under = unsafe { WindowFromPoint(pt) };
+    let root = (!under.0.is_null()).then(|| unsafe { GetAncestor(under, GA_ROOT) }).filter(|r| !r.0.is_null());
+    Some((root.map_or(0, |r| r.0 as isize), (pt.x, pt.y)))
+}
+
 pub fn is_minimized(hwnd: isize) -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(hwnd as *mut _)).as_bool() }
 }
@@ -122,11 +134,52 @@ pub fn set_app_id(id: &str) {
     }
 }
 
+/// Windows 11 rounds this window's corners itself, with no border of its own: for an opaque popup, whose corners can't be cleared
+/// to transparent (an opaque window is what lets GPUI draw ClearType text).
+pub fn set_rounded_no_border(hwnd: isize) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+    let h = HWND(hwnd as *mut _);
+    let corners = DWMWCP_ROUND;
+    let border: u32 = DWMWA_COLOR_NONE;
+    unsafe {
+        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corners as *const _ as _, std::mem::size_of_val(&corners) as u32);
+        let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &border as *const _ as _, std::mem::size_of::<u32>() as u32);
+    }
+}
+
+/// The colour of the thin border Windows 11 draws around this window, as a COLORREF (0x00BBGGRR).
+pub fn set_border_color(hwnd: isize, colorref: u32) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DwmSetWindowAttribute};
+    unsafe {
+        let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_BORDER_COLOR, &colorref as *const _ as _, std::mem::size_of::<u32>() as u32);
+    }
+}
+
 pub fn set_dark_mode(hwnd: isize, dark: bool) {
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
     let v: i32 = dark as i32;
     unsafe {
         let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const _ as _, std::mem::size_of::<i32>() as u32);
+    }
+}
+
+/// A cloaked window counts as visible to its app (it is drawn and laid out) but DWM does not put it on screen.
+pub fn set_cloaked(hwnd: isize, cloaked: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let v: i32 = cloaked as i32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_CLOAK, &v as *const _ as _, std::mem::size_of::<i32>() as u32);
+    }
+}
+
+/// Gives a window the system's own corners back (`DWMWCP_DEFAULT`: what Windows rounds every window to). The Acrylic material asks
+/// for small corners on the way (right for a popup); a main window with Acrylic got them too and looked squarer than the other
+/// windows (issue 385). Ignored before Windows 11.
+pub fn set_system_corners(hwnd: isize) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DwmSetWindowAttribute};
+    let v = DWMWCP_DEFAULT;
+    unsafe {
+        let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE, &v as *const _ as _, std::mem::size_of_val(&v) as u32);
     }
 }
 
@@ -170,9 +223,29 @@ pub fn set_owner(hwnd: isize, owner: isize) {
 pub fn raise_above_owner(hwnd: isize) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+    // An owner that is "always on top" (Prism's Download File dialog, any pinned window) lies in the topmost band: HWND_TOP only
+    // reaches the top of the normal band, under it. Windows' own dialog, created with that owner, is made topmost with it; ours
+    // gets its owner afterwards, so it joins the topmost band here.
+    let owner = owner_of(hwnd);
+    let after = if owner != 0 && owner_chain_topmost(owner) { HWND_TOPMOST } else { HWND_TOP };
     unsafe {
-        let _ = SetWindowPos(HWND(hwnd as *mut _), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(HWND(hwnd as *mut _), Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
+}
+
+/// Whether `hwnd` or any window that owns it (up the chain) is "always on top".
+pub fn owner_chain_topmost(hwnd: isize) -> bool {
+    let mut h = hwnd;
+    for _ in 0..16 {
+        if h == 0 {
+            return false;
+        }
+        if is_topmost(h) {
+            return true;
+        }
+        h = owner_of(h);
+    }
+    false
 }
 
 /// Makes a window usable again (EnableWindow): a dialog disables its owner while it is open.
@@ -186,9 +259,20 @@ pub fn enable(hwnd: isize) {
 
 /// Gives the foreground back to `owner` (another app's window) while we still hold it: when our
 /// window closes, Windows would otherwise activate whatever window comes next.
-pub fn hand_foreground(owner: isize) {
+///
+/// The owner is enabled first. The asking app disabled it for the dialog and enables it again only once our answer reaches it,
+/// which can be after our window is gone: a disabled owner can't take the foreground, so Windows gave it to another app and the
+/// browser fell behind it (Firefox, whose dialogs run in a helper process that can't take the foreground back itself).
+///
+/// The foreground goes to the owner's top-level window. WHY (a Discord report, 2026-12-04, Zen browser: "Cancel download file
+/// minimized the browser"; its log named a different owner window for every dialog, never the one in front): a Firefox-based
+/// browser gives a dialog a small hidden CHILD window of its own as the owner, made for that one dialog and destroyed after it.
+/// A child window cannot be the foreground window, so the browser did not get the foreground back and the window behind it came
+/// to the front when ours closed. Returns the window the foreground was handed to and whether Windows took it, for the log.
+pub fn hand_foreground(owner: isize) -> (isize, bool) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow};
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GA_ROOT, GetAncestor, GetWindowThreadProcessId, SetForegroundWindow};
     unsafe {
         let h = HWND(owner as *mut _);
         let mut pid = 0u32;
@@ -196,7 +280,13 @@ pub fn hand_foreground(owner: isize) {
         if pid != 0 {
             let _ = AllowSetForegroundWindow(pid);
         }
-        let _ = SetForegroundWindow(h);
+        let _ = EnableWindow(h, true);
+        let root = GetAncestor(h, GA_ROOT);
+        let top = if root.is_invalid() { h } else { root };
+        if top != h {
+            let _ = EnableWindow(top, true);
+        }
+        (top.0 as isize, SetForegroundWindow(top).as_bool())
     }
 }
 
@@ -250,8 +340,12 @@ fn bring_to_front_inner(hwnd: isize, alt_tap: bool) {
             // no keyboard focus granted: at least on top of every other window
             use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos};
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            let was_topmost = is_topmost(hwnd);
             let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
-            let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            // (a window that was topmost already, such as a picker above an always-on-top app, stays so)
+            if !was_topmost {
+                let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            }
         }
     }
 }
@@ -364,4 +458,23 @@ pub fn exists(hwnd: isize) -> bool {
 /// The window in front (0 when none).
 pub fn foreground() -> isize {
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize }
+}
+
+/// Makes a popup window click-through (`WS_EX_TRANSPARENT`) so mouse events pass through to the window underneath.
+pub fn set_click_through(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, WS_EX_TRANSPARENT};
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let _ = SetWindowLongPtrW(h, GWL_EXSTYLE, (ex | WS_EX_TRANSPARENT.0) as isize);
+    }
+}
+
+/// Screen rectangle `[left, top, right, bottom]` of `hwnd` in device px (`None` when invalid).
+pub fn rect_of(hwnd: isize) -> Option<[i32; 4]> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut r).ok()? };
+    Some([r.left, r.top, r.right, r.bottom])
 }

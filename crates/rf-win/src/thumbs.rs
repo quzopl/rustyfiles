@@ -34,6 +34,54 @@ pub enum Kind {
     Icon,
     /// Real thumbnail if the shell has one; otherwise falls back to the icon.
     Thumbnail,
+    /// The file's own picture or nothing (an error): for types that may or may not have one (see `has_provider`), where the caller
+    /// has something better to show than this one file's icon.
+    ThumbnailOnly,
+}
+
+/// Whether the shell has a thumbnail provider for files of this extension (lower case, no dot): one a program registered for the
+/// type itself, for its class or for its kind. Read from the registry once for each extension and remembered until the program ends
+/// (a provider installed meanwhile is seen after a restart).
+///
+/// WHY (issue 307): thumbnails were asked for a fixed list of types only (pictures, videos, PDFs and a few more), so a type that a
+/// thumbnail extension such as SageThumbs 2K draws (`.pcraft`, `.swf`, a sound file's cover) stayed an icon here while Explorer
+/// showed its picture.
+pub fn has_provider(ext: &str) -> bool {
+    static KNOWN: Mutex<Option<std::collections::HashMap<String, bool>>> = Mutex::new(None);
+    if ext.is_empty() || ext.len() > 32 || !ext.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '+' | '~')) {
+        return false;
+    }
+    if let Some(&known) = KNOWN.lock().get_or_insert_with(Default::default).get(ext) {
+        return known;
+    }
+    // (asked outside the lock: two threads may both ask about a new extension, and both get the same answer)
+    let found = provider_of(ext).is_some_and(|p| Some(&p) != none_provider().as_ref());
+    KNOWN.lock().get_or_insert_with(Default::default).insert(ext.to_string(), found);
+    found
+}
+
+/// What the shell answers for an extension nobody registered: a provider that stands for every file there is (should one exist)
+/// is no sign that this type has a picture of its own.
+fn none_provider() -> Option<String> {
+    static NONE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NONE.get_or_init(|| provider_of("rustyfiles-no-such-type")).clone()
+}
+
+/// The class of the thumbnail provider the shell would use for this extension (IThumbnailProvider, or the older IExtractImage).
+fn provider_of(ext: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{ASSOCF_NONE, ASSOCSTR_SHELLEXTENSION, AssocQueryStringW};
+    let dotted = wide(&format!(".{ext}"));
+    ["{E357FCCD-A995-4576-B01F-234630154E96}", "{BB2E617C-0920-11D1-9A0B-00C04FC2D6C1}"].iter().find_map(|interface| {
+        let interface = wide(interface);
+        let mut buf = [0u16; 64];
+        let mut len = buf.len() as u32;
+        // SAFETY: both strings end in a zero and `len` is the buffer's size in characters
+        let hr = unsafe {
+            AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_SHELLEXTENSION, PCWSTR(dotted.as_ptr()), PCWSTR(interface.as_ptr()), Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len)
+        };
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        (hr == windows::Win32::Foundation::S_OK && end > 0).then(|| String::from_utf16_lossy(&buf[..end]).to_uppercase())
+    })
 }
 
 /// Starts GDI+ once and never shuts it down.
@@ -92,16 +140,61 @@ fn design_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     .flatten()
 }
 
+/// A maker of video thumbnails that the program registers (`set_video_thumbnail`): this crate does not depend on the video engine
+/// (rustdecoder, in rf-app), so the engine's maker is handed in. It answers `None` for anything it cannot or may not do, and the
+/// shell makes the thumbnail then, as before.
+static VIDEO_THUMBNAIL: std::sync::OnceLock<fn(&Path, u32) -> Option<Bgra>> = std::sync::OnceLock::new();
+
+/// Registers the maker of video thumbnails (once; a second call is ignored).
+pub fn set_video_thumbnail(f: fn(&Path, u32) -> Option<Bgra>) {
+    let _ = VIDEO_THUMBNAIL.set(f);
+}
+
 pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     if matches!(kind, Kind::Thumbnail) {
         if let Some(b) = design_thumbnail(path, size) {
             return Ok(b);
         }
+        // a camera JPEG or RAW from the preview the camera put inside the file (see `embedded_thumb`): tens of times faster than
+        // the shell's decode of the whole picture; a file without such a preview goes on to the shell
+        if crate::embedded_thumb::handles(path)
+            && let Some(b) = crate::embedded_thumb::thumbnail(path, size)
+        {
+            return Ok(b);
+        }
+        // a big JPEG without such a preview from the average of its 8x8 blocks (see `dc_thumb`): 20-28 ms against the shell's
+        // 166-244 ms; a small, progressive or otherwise unusual file goes on to the shell
+        if let Some(b) = crate::dc_thumb::thumbnail(path, size) {
+            return Ok(b);
+        }
+        // a video's first picture decoded on the graphics card by our own engine (4K HEVC 24 ms against the shell's ~400 ms); a
+        // file or codec it cannot do, a black first picture, an error, a timeout and a panic all go on to the shell
+        if crate::embedded_thumb::enabled()
+            && let Some(f) = VIDEO_THUMBNAIL.get()
+            && let Some(b) = f(path, size)
+        {
+            return Ok(b);
+        }
+        // SVG drawings from the file itself (issue 1001): Windows has no thumbnail provider for them either
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+            && let Some(b) = crate::look::decode::svg_thumbnail(path, size)
+        {
+            return Ok(b);
+        }
+        // Photoshop files from the file itself: Windows has no thumbnail provider for them
+        if crate::psd_thumb::handles(path)
+            && let Some(b) = crate::psd_thumb::thumbnail(path, size)
+        {
+            return Ok(b);
+        }
     }
     // A customised folder's icon straight from the file its desktop.ini names. The shell keeps a folder's desktop.ini in this
     // process: asked again after the icon was changed a second time, it gave the first icon back (issue 65). A file that gives no
-    // picture leaves it to the shell, as before.
-    if matches!(kind, Kind::Icon)
+    // picture leaves it to the shell, as before. Only a folder the shell itself would read it for: a plain folder's picture fills the
+    // one slot every plain folder shares, and a NAS's `#recycle` with the Recycle Bin in its desktop.ini gave all of them that icon
+    // (issue 917).
+    if matches!(kind, Kind::Icon | Kind::Thumbnail)
+        && std::fs::metadata(path).is_ok_and(|m| folder_has_own_icon(std::os::windows::fs::MetadataExt::file_attributes(&m)))
         && let Some((file, index)) = crate::folder_custom::folder_icon(path)
     {
         let file = std::path::PathBuf::from(crate::folder_custom::expand_env(&file));
@@ -115,15 +208,129 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     let w = wide(path);
     let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None)? };
     let sz = SIZE { cx: size as i32, cy: size as i32 };
+    // An icon asked at a size it has no image for (53, 105 px: a tile at 175 %) is stretched by the shell itself, with a dark rim
+    // around its edges; it is asked at the next size icons are drawn at and brought down here with a proper filter (issue 253).
+    let icon_px = icon_step(size);
+    let icon_sz = SIZE { cx: icon_px as i32, cy: icon_px as i32 };
     let hbmp = match kind {
-        Kind::Icon => unsafe { factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? },
-        Kind::Thumbnail => unsafe {
-            factory
-                .GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))
-                .or_else(|_| factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK))?
+        Kind::Icon => unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? },
+        Kind::Thumbnail => match unsafe { factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) } {
+            Ok(h) => h,
+            Err(_) => {
+                // A common picture the shell gives no thumbnail for is decoded here before it falls back to its icon (issue 1440:
+                // some JPGs and PNGs showed only their icon on one PC, where Windows' own thumbnail of them failed: thumbnails
+                // switched off in Explorer, or a broken codec installed over Windows' own). The same file gets a thumbnail here.
+                if is_common_picture(path)
+                    && let Some(b) = crate::look::decode::own_picture_thumbnail(path, size)
+                {
+                    return Ok(b);
+                }
+                unsafe { factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? }
+            }
         },
+        Kind::ThumbnailOnly => unsafe { factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))? },
     };
     let r = hbitmap_to_bgra(hbmp);
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+    }
+    if matches!(kind, Kind::Icon) {
+        return r.map(|b| fit_to(b, size));
+    }
+    // A folder's preview is the folder drawn with its first pictures in it, on a transparent ground. For some folders (a hidden one,
+    // some with programs' pictures in them) the shell hands it over with no alpha at all, and it came out as a black square with the
+    // folder in it: such a folder gets its icon instead.
+    if matches!(kind, Kind::Thumbnail)
+        && r.as_ref().is_ok_and(|b| b.data.chunks_exact(4).all(|p| p[3] == 255))
+        && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+    {
+        let hbmp = unsafe { factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? };
+        let r = hbitmap_to_bgra(hbmp);
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        }
+        return r;
+    }
+    r
+}
+
+/// The picture types every PC can show, which our own decoders read without Windows' codecs. Pure.
+fn is_common_picture(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "webp", "tif", "tiff"].iter().any(|x| e.eq_ignore_ascii_case(x))
+    })
+}
+
+/// The sizes icons come in (Windows' image lists and the usual .ico sizes): an icon asked at another size is asked at the next one up.
+const ICON_STEPS: [u32; 10] = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
+
+/// The icon size to ask the shell for, for a picture `size` px big.
+fn icon_step(size: u32) -> u32 {
+    ICON_STEPS.iter().copied().find(|&s| s >= size).unwrap_or(size)
+}
+
+/// How many pixels of a picture are kept (its longer side), for a request of `size` that may name its box (`fit`).
+///
+/// The box's own pixels when the asker knows them. Otherwise up to three times what was asked: the askers that give their size in
+/// the interface's pixels count on a bigger picture to stay sharp on a scaled display (three times covers 300 %, and leaves
+/// Windows' usual 256 px thumbnails alone for anything asked at 86 px and up), but not on ANY size. The first time a video's
+/// thumbnail is made, Windows hands back the frame it took, 1280 x 720 and 3.6 MB for a request of 144 px (measured on four new
+/// videos; asked a second time it gives 256 x 144). A screenful of those filled the 64 MB the pictures may take, the ones in
+/// view were thrown out and asked for again, and the tiles went back to their icons and to their pictures over and over until
+/// each had been asked for twice (a Discord report on 1.0.0: "thumbnails ... keep switching back to the file icon").
+fn kept_px(size: u32, fit: Option<u32>) -> u32 {
+    fit.unwrap_or(size.saturating_mul(3))
+}
+
+/// A picture that came out bigger than its box on the screen, made to fit `size` (its longer side); any other is handed back as it
+/// is. Done for the requests that name their box's pixels (`Request::fit`), on the worker's thread.
+///
+/// The shell may answer with more pixels than asked (`SIIGBF_BIGGERSIZEOK`), and for a folder's preview it always does: 256 x 256,
+/// whatever the size. Such a picture went to the screen as it was and the graphics card squeezed it into the tile, from four
+/// neighbouring pixels a point and nothing else: jagged at 100 % (256 into 96) and soft at 175 % (256 into 168), "blurred and
+/// pixelated" in the report (issue 253). Here, on the worker's thread, every pixel of the result is the weighted mean of all the
+/// pixels it stands for, and the tile then draws it one to one.
+///
+/// The mean is taken with the colours weighted by their alpha: a transparent pixel's colour is black, and it would darken the
+/// picture's edge otherwise.
+fn fit_to(b: Bgra, size: u32) -> Bgra {
+    let longest = b.width.max(b.height);
+    if size == 0 || longest <= size || b.data.len() != (b.width as usize) * (b.height as usize) * 4 {
+        return b;
+    }
+    let side = |v: u32| ((v as u64 * size as u64 + longest as u64 / 2) / longest as u64).max(1) as u32;
+    let (w, h) = (side(b.width), side(b.height));
+    let mut data = b.data;
+    for p in data.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a != 255 {
+            p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
+            p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
+            p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
+        }
+    }
+    let Some(src) = image::RgbaImage::from_raw(b.width, b.height, data) else { return Bgra { width: 0, height: 0, data: Vec::new() } };
+    let mut data = image::imageops::resize(&src, w, h, image::imageops::FilterType::CatmullRom).into_raw();
+    for p in data.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a != 0 && a != 255 {
+            p[0] = ((p[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            p[1] = ((p[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            p[2] = ((p[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    Bgra { width: w, height: h, data }
+}
+
+/// The file's own picture only (a song's cover art, a video's frame), never its type's icon: `None` when it has none. Blocking.
+pub fn picture_only(path: &Path, size: u32) -> Option<Bgra> {
+    keep_gdiplus_alive();
+    ensure_com();
+    let w = wide(path);
+    let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }.ok()?;
+    let sz = SIZE { cx: size as i32, cy: size as i32 };
+    let hbmp = unsafe { factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) }.ok()?;
+    let r = hbitmap_to_bgra(hbmp).ok();
     unsafe {
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
     }
@@ -203,13 +410,17 @@ pub struct Request {
     pub kind: Kind,
     /// The picture the user is looking at right now (the preview pane's): see `ThumbPool` lanes.
     pub urgent: bool,
+    /// The pixels the picture's box has on the screen, when the asker knows them: a picture that comes out bigger is made to fit
+    /// them (`fit_to`). `None` leaves the picture as Windows gave it, which is what every asker that gives its size in the
+    /// interface's own pixels counts on (on a scaled display the bigger picture is what keeps it sharp there).
+    pub fit: Option<u32>,
     /// When it was handed to the pool (for `Response::waited`).
     queued: std::time::Instant,
 }
 
 impl Request {
     pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-        Self { key, path, size, kind, urgent: false, queued: std::time::Instant::now() }
+        Self { key, path, size, kind, urgent: false, fit: None, queued: std::time::Instant::now() }
     }
 }
 
@@ -250,6 +461,30 @@ fn urgent_image(path: &Path, size: u32, kind: Kind) -> Option<Bgra> {
         }
     }
     get_image(path, size, kind).ok()
+}
+
+/// The picture of a worker's request: from our own thumbnail files when they have it (`thumb_disk`), else made as always and,
+/// when that cost something, written there for next time. Only thumbnails (not plain icons) and only what the disk cache
+/// accepts (a file, not too big); anything wrong with the cache ends in making the picture the old way.
+fn make_or_read(req: &Request) -> Option<Bgra> {
+    let make = || get_image(&req.path, req.size, req.kind).ok().map(|b| fit_to(b, kept_px(req.size, req.fit)));
+    let kind = match req.kind {
+        Kind::Thumbnail => 1,
+        Kind::ThumbnailOnly => 2,
+        Kind::Icon => return make(),
+    };
+    let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), kind) else { return make() };
+    if let Some(b) = crate::thumb_disk::get_safe(&store, &key) {
+        return Some(b);
+    }
+    let started = std::time::Instant::now();
+    let made = make();
+    if let Some(b) = &made
+        && started.elapsed() >= crate::thumb_disk::MIN_COST
+    {
+        crate::thumb_disk::put_safe(&store, &key, b);
+    }
+    made
 }
 
 /// The lane for the picture the user is looking at (see `ThumbPool`): its own queue and a thread or two.
@@ -322,7 +557,7 @@ impl ThumbPool {
                             let req = stack.lock().pop();
                             let Some(req) = req else { break };
                             let started = std::time::Instant::now();
-                            let image = get_image(&req.path, req.size, req.kind).ok().map(Arc::new);
+                            let image = make_or_read(&req).map(Arc::new);
                             on_done(Response { key: req.key, image, dropped: false, waited: started - req.queued, took: started.elapsed(), urgent: false });
                         }
                     }
@@ -373,6 +608,90 @@ impl ThumbPool {
 
 #[cfg(test)]
 mod tests {
+    /// Issue 1440: a JPG the shell gave no thumbnail for showed its icon. Our own decoders make one from the file alone, at the asked
+    /// size, upright, whatever Windows' codecs do; only picture types every PC reads are tried this way.
+    #[test]
+    fn a_picture_the_shell_cannot_thumbnail_is_decoded_here() {
+        use std::path::Path;
+        let dir = std::env::temp_dir().join(format!("rf-own-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Armadura 59656325.jpg");
+        image::RgbImage::from_fn(192, 268, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])).save(&file).unwrap();
+        let b = super::super::look::decode::own_picture_thumbnail(&file, 64).expect("a thumbnail");
+        assert!(b.width.max(b.height) <= 64 && b.height > b.width, "{}x{}", b.width, b.height);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(super::is_common_picture(Path::new("a.JPG")) && super::is_common_picture(Path::new("b.png")));
+        assert!(!super::is_common_picture(Path::new("c.mp4")) && !super::is_common_picture(Path::new("d")));
+    }
+
+    #[test]
+    fn an_icon_is_asked_at_the_next_size_it_comes_in() {
+        use super::icon_step;
+        assert_eq!(icon_step(32), 32);
+        assert_eq!(icon_step(53), 64);
+        assert_eq!(icon_step(105), 128);
+        assert_eq!(icon_step(168), 256);
+        assert_eq!(icon_step(300), 300, "bigger than any step: as asked");
+    }
+
+    /// What is kept of a picture: its box's pixels when the request names them, three times the asked size otherwise.
+    #[test]
+    fn a_videos_first_thumbnail_does_not_stay_at_the_frames_size() {
+        use super::{Bgra, fit_to, kept_px};
+        assert_eq!((kept_px(144, None), kept_px(144, Some(144)), kept_px(96, None)), (432, 144, 288));
+        let frame = || Bgra { width: 1280, height: 720, data: vec![255; 1280 * 720 * 4] };
+        let kept = fit_to(frame(), kept_px(144, None));
+        assert_eq!((kept.width, kept.height), (432, 243), "a list that asked in the interface's pixels");
+        let tile = fit_to(frame(), kept_px(144, Some(144)));
+        assert_eq!((tile.width, tile.height), (144, 81), "a tile that named its box");
+        // Windows' usual thumbnail for the same request is left as it is
+        let usual = fit_to(Bgra { width: 256, height: 144, data: vec![9; 256 * 144 * 4] }, kept_px(144, None));
+        assert_eq!((usual.width, usual.height, usual.data[0]), (256, 144, 9));
+    }
+
+    /// A picture bigger than asked for is made to fit, with its colours kept right up to a transparent edge (issue 253).
+    #[test]
+    fn a_picture_bigger_than_asked_is_made_to_fit() {
+        use super::{Bgra, fit_to};
+        // a yellow square with a transparent frame around it, as a folder's 256 px preview is
+        let (w, h) = (256u32, 256u32);
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        // (its edges between two of the smaller picture's pixels, so that those come out part see-through)
+        for y in 37..219u32 {
+            for x in 37..219u32 {
+                let i = ((y * w + x) * 4) as usize;
+                data[i..i + 4].copy_from_slice(&[40, 200, 250, 255]);
+            }
+        }
+        let b = fit_to(Bgra { width: w, height: h, data }, 168);
+        assert_eq!((b.width, b.height, b.data.len()), (168, 168, 168 * 168 * 4));
+        let at = |x: u32, y: u32| -> [u8; 4] { b.data[((y * 168 + x) * 4) as usize..][..4].try_into().unwrap() };
+        assert_eq!(at(84, 84), [40, 200, 250, 255], "the middle keeps its colour");
+        assert_eq!(at(2, 2)[3], 0, "the frame stays transparent");
+        // on the edge of the square the pixels are part see-through, and their colour is still the square's, not darkened by
+        // the transparent ground's black
+        let edge = (0..168).map(|x| at(x, 84)).find(|p| p[3] > 20 && p[3] < 235).expect("a part see-through pixel on the edge");
+        assert!(edge[0].abs_diff(40) <= 12 && edge[1].abs_diff(200) <= 12 && edge[2].abs_diff(250) <= 12, "{edge:?}");
+        // the longer side decides, and a picture that fits already is left as it is
+        let wide = fit_to(Bgra { width: 200, height: 100, data: vec![255; 200 * 100 * 4] }, 100);
+        assert_eq!((wide.width, wide.height), (100, 50));
+        let small = fit_to(Bgra { width: 48, height: 48, data: vec![7; 48 * 48 * 4] }, 168);
+        assert_eq!((small.width, small.height, small.data[0]), (48, 48, 7));
+    }
+
+    #[test]
+    fn a_type_has_a_thumbnail_provider_only_when_one_is_registered_for_it() {
+        // (Windows registers one for its own picture types; nothing does for a type nobody knows, a name that is no extension, or none)
+        assert!(super::has_provider("jpg"), "{:?}", super::provider_of("jpg"));
+        assert!(!super::has_provider("rustyfiles-another-unknown-type"));
+        assert!(!super::has_provider(""));
+        assert!(!super::has_provider(r"a\b"));
+        // what this machine says about the types the list never asked for (printed for a look: `-- --nocapture`)
+        for ext in ["mp3", "m4a", "opus", "flac", "wav", "ttf", "otf", "txt", "exe", "lnk", "url", "zip", "msi", "html", "svg", "docx", "swf", "pcraft"] {
+            println!("{ext}: {:?}", super::provider_of(ext).filter(|p| Some(p) != super::none_provider().as_ref()));
+        }
+    }
+
     use super::*;
 
     /// A JPEG with a red top-left corner, turned clockwise via its EXIF tag: the shell
@@ -559,11 +878,28 @@ mod tests {
         let attrs_of = |p: &Path| unsafe { windows::Win32::Storage::FileSystem::GetFileAttributesW(windows::core::PCWSTR(crate::wide::wide(p).as_ptr())) };
         let (a_plain, a_own) = (attrs_of(&plain), attrs_of(&own));
         let (i_plain, i_own) = (get_image(&plain, 32, Kind::Icon).unwrap(), get_image(&own, 32, Kind::Icon).unwrap());
+        let (t_plain, t_own) = (get_image(&plain, 32, Kind::Thumbnail).unwrap(), get_image(&own, 32, Kind::Thumbnail).unwrap());
         // (the folder is read-only now: take the mark off so that the scratch folder can be removed)
         let _ = crate::folder_custom::set_folder_icon(&own, None);
         let _ = std::fs::remove_dir_all(&base);
         assert!(!folder_has_own_icon(a_plain) && folder_has_own_icon(a_own), "plain {a_plain:#x}, customised {a_own:#x}");
         assert!(i_plain.data != i_own.data, "the customised folder's picture is the plain folder's");
+        assert!(t_plain.data != t_own.data, "the customised folder's thumbnail must keep its custom icon");
+    }
+
+    /// A desktop.ini in a folder that is neither read-only nor a system folder is not read, as the shell does not read it: the
+    /// folder is drawn as a plain one (issue 917, a Synology share's `#recycle` naming the Recycle Bin icon).
+    #[test]
+    fn an_unmarked_folder_with_a_desktop_ini_is_drawn_plain() {
+        let base = std::env::temp_dir().join(format!("rf-foldericon-unmarked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (plain, recycle) = (base.join("plain"), base.join("#recycle"));
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&recycle).unwrap();
+        std::fs::write(recycle.join("desktop.ini"), "[.ShellClassInfo]\r\nIconFile=%SystemRoot%\\system32\\SHELL32.dll\r\nIconIndex=32\r\n").unwrap();
+        let (i_plain, i_recycle) = (get_image(&plain, 32, Kind::Icon).unwrap(), get_image(&recycle, 32, Kind::Icon).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(i_plain.data == i_recycle.data, "an unmarked folder took the icon its desktop.ini names");
     }
 
     #[test]

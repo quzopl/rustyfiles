@@ -49,6 +49,8 @@ pub const UNFOLD_MS: f32 = 380.0;
 pub const UNFOLD_BOUNCE: f32 = 0.25;
 /// A click on the speaker is the "latest" state for this long, while the audio thread has not yet answered with a snapshot.
 pub const MUTE_PENDING_MS: u64 = 1_000;
+/// Minimum spacing between two volume-preview beeps during rapid wheel scrolling or held arrow keys.
+pub const VOLUME_CHIME_COOLDOWN_MS: u64 = 180;
 /// A slider's width in its card (the card's inner width less the buttons at its ends).
 pub const SLIDER_W: f32 = 240.0;
 
@@ -65,8 +67,7 @@ pub enum Tile {
 /// The connectivity tiles this machine gets, in their order. A tile whose source is not there (no Wi-Fi or Bluetooth radio, no
 /// battery, no network source) is left out, not shown dead; a source that has not answered yet (`None`) gets none either.
 ///
-/// A machine with a Wi-Fi radio has a Wi-Fi tile (the user, 2026-11-15, of a PC on a cable whose Wi-Fi was off: "wifi tuşu yok
-/// nedense"): the two radios first, then the network tile for a connection that is NOT Wi-Fi (the cable). There the network tile
+/// A machine with a Wi-Fi radio has a Wi-Fi tile (also on a PC on a cable whose Wi-Fi is off): the two radios first, then the network tile for a connection that is NOT Wi-Fi (the cable). There the network tile
 /// has nothing to say while the machine is on Wi-Fi or on nothing, and is left out. Without a Wi-Fi radio the network tile is the
 /// network's one tile and comes first, as before.
 pub fn tiles(net: Option<&NetworkSnapshot>, wifi: Option<&WifiSnapshot>, bt: Option<&BluetoothSnapshot>, battery: Option<&BatterySnapshot>) -> Vec<Tile> {
@@ -213,11 +214,10 @@ pub struct Layout {
 /// The sections a machine gets, top to bottom, without the bottom row (which is always there) and with nothing opened out: who
 /// uses the microphone, the tiles, what plays, the sound, the brightness.
 ///
-/// ONE ROW FOR THE THINGS OF ONE KIND (the user, 2026-11-15, of the panel that had a card for the speaker, one for the microphone
-/// and a slider for each display: "mesela mikrofonla hoparlör aynı satırda olur ama hangisine tıklarsan o genişler. monitörde de
-/// aynı. hem 3-4 monitörü olan adamın yeri çok dolmaz."): the speaker and the microphone are one card, the displays are one card,
+/// ONE ROW FOR THE THINGS OF ONE KIND (the panel had a card for the speaker, one for the microphone
+/// and a slider for each display, which took too much room with several monitors): the speaker and the microphone are one card, the displays are one card,
 /// and in each the one that was pressed has the slider while the others are a round button ([`Swap`]). The quick buttons stand in
-/// the bottom row, in the room beside the panel's own three ("burayı da değerlendirelim").
+/// the bottom row, in the room beside the panel's own three.
 fn base(s: &Shown) -> Vec<Section> {
     [
         s.in_use.then_some(Section::InUse),
@@ -233,9 +233,8 @@ fn base(s: &Shown) -> Vec<Section> {
 
 /// The panel's layout.
 ///
-/// A DETAIL TAKES THE PLACE OF OTHER SECTIONS, it is not added to them (the user, 2026-11-15: "ses aygıtlarına tıklayınca panelin
-/// genişlemesi yerine üstteki player ethernet ve blutooth alanlarının yerine genişlesin", and of the tiles: "onlar da aynı şekilde
-/// alta doğru genişleyebilir"). A list of devices opens out UPWARDS from its card (the outputs from the sound card, the inputs
+/// A DETAIL TAKES THE PLACE OF OTHER SECTIONS, it is not added to them (so the panel does not grow; a tile's detail opens downwards the same
+/// way). A list of devices opens out UPWARDS from its card (the outputs from the sound card, the inputs
 /// from the microphone's): its card stands where everything above that card was, and the card that was pressed stays where it
 /// is. A tile's list opens out DOWNWARDS: its card stands where everything under the tiles was, and the tiles stay. The card is as
 /// tall as the room it takes, so the panel keeps its height; its rows scroll when they are more than fit. ONLY when that room is
@@ -685,6 +684,21 @@ pub fn network_text(s: &NetworkSnapshot, w: Words) -> TileText {
     }
 }
 
+/// The network tile of a PC with a wired card (`rf_win::ethernet`): the card turned off, on and in use, or on with something else in
+/// use (no cable, or Wi-Fi in front). Its button turns the card on and off; it is lit while the card is on.
+pub fn wired_text(enabled: bool, net: Option<&NetworkSnapshot>, w: Words) -> TileText {
+    let tr = w.tr;
+    let t = |subtitle: &str, active: bool| TileText { title: "Ethernet".into(), subtitle: subtitle.into(), active };
+    if !enabled {
+        return t(tr("Kapalı"), false);
+    }
+    match net.map(|n| (&n.link, n.reach)) {
+        Some((Link::Ethernet, Reach::Internet)) => t(tr("Bağlı"), true),
+        Some((Link::Ethernet, _)) => t(tr("İnternet yok"), true),
+        _ => t(tr("Bağlı değil"), true),
+    }
+}
+
 /// The Wi-Fi tile: off, on with nothing connected, or the network it is on. The name comes from the list of networks, or, when
 /// Windows does not give that list (location is off), from the connection in use.
 pub fn wifi_text(s: &WifiSnapshot, net: Option<&NetworkSnapshot>, w: Words) -> TileText {
@@ -699,6 +713,43 @@ pub fn wifi_text(s: &WifiSnapshot, net: Option<&NetworkSnapshot>, w: Words) -> T
         Power::On => name.unwrap_or_else(|| tr("Bağlı değil").to_string()),
     };
     TileText { title: "Wi-Fi".into(), subtitle, active: s.power == Power::On }
+}
+
+/// The Wi-Fi version, short ("6E", "7"): the standard of the connection in use while there is one, else the highest the card
+/// supports. (At first it was the
+/// connection's alone, as Windows' network properties and the quick settings of phones show it, and on a PC on Ethernet the tile then
+/// said nothing. macOS's detailed Wi-Fi menu also tells the card's supported modes while not connected.)
+pub fn wifi_tag(s: &WifiSnapshot) -> Option<String> {
+    match s.standard {
+        Some(st) if s.power == Power::On => Some(st.short()),
+        _ => s.card_generation.map(|g| g.to_string()),
+    }
+}
+
+/// "Wi-Fi 6E", or "Wi-Fi" when no standard is known.
+pub fn wifi_title(s: &WifiSnapshot) -> String {
+    wifi_tag(s).map_or_else(|| "Wi-Fi".into(), |t| format!("Wi-Fi {t}"))
+}
+
+/// The Bluetooth adapter's version, when Windows tells it: "5.4".
+pub fn bluetooth_tag(s: &BluetoothSnapshot) -> Option<String> {
+    s.version.map(str::to_string)
+}
+
+/// What a connected device's row says, as Windows words it: which of its sound can be used now, if that is known (a mouse has none,
+/// and says only that it is connected). The key of the text (`i18n::t`).
+pub fn bt_connected_key(voice: bool, music: bool) -> &'static str {
+    match (voice, music) {
+        (true, true) => "Bağlı · ses, müzik",
+        (true, false) => "Bağlı · ses",
+        (false, true) => "Bağlı · müzik",
+        (false, false) => "Bağlı",
+    }
+}
+
+/// "Bluetooth 5.4", or "Bluetooth".
+pub fn bluetooth_title(s: &BluetoothSnapshot) -> String {
+    bluetooth_tag(s).map_or_else(|| "Bluetooth".into(), |t| format!("Bluetooth {t}"))
 }
 
 /// One row of the network tile's detail: a name, what it is, and for the modem the address of its own pages (a click opens them).
@@ -837,6 +888,7 @@ pub fn network_icon(g: NetworkGlyph) -> L {
         NetworkGlyph::WiFi(2) => L::WifiHigh,
         NetworkGlyph::WiFi(_) => L::Wifi,
         NetworkGlyph::Other => L::Network,
+        NetworkGlyph::NoInternet => L::GlobeOff,
     }
 }
 
@@ -884,6 +936,28 @@ pub fn battery_icon(s: &BatterySnapshot) -> L {
     }
 }
 
+/// What colour the battery button takes with "show the battery level" on: none while it has enough, green while it charges, orange
+/// and then red as it runs low on the battery (plugged in it is never low: it is filling or full).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryTone {
+    Plain,
+    Charging,
+    Low,
+    Critical,
+}
+
+/// The battery's tone, from its last reading. 25 % and 15 % are where the orange and the red start.
+pub fn battery_tone(s: &BatterySnapshot) -> BatteryTone {
+    if s.charging {
+        return BatteryTone::Charging;
+    }
+    match s.percent {
+        Some(p) if !s.on_ac && p <= 15 => BatteryTone::Critical,
+        Some(p) if !s.on_ac && p <= 25 => BatteryTone::Low,
+        _ => BatteryTone::Plain,
+    }
+}
+
 // ------------------------------------------------------------------ the slider
 
 /// What a click on the speaker asks for. `pending` is what the previous click asked for and how many ms ago: until the audio thread
@@ -927,6 +1001,16 @@ pub fn slider_fraction_at(x: f32, left: f32, width: f32) -> f32 {
     ((x - left - thumb / 2.0) / run).clamp(0.0, 1.0)
 }
 
+/// What a keyboard or wheel step on the volume slider should do about the preview chime, given how many ms ago the last one played:
+/// `None` means play right away; `Some(wait_ms)` means wait `wait_ms` before playing a single trailing chime so rapid steps do not
+/// stutter over each other and the final volume is still heard.
+pub fn volume_chime_delay(since_last_ms: Option<u64>) -> Option<u64> {
+    match since_last_ms {
+        Some(elapsed) if elapsed < VOLUME_CHIME_COOLDOWN_MS => Some(VOLUME_CHIME_COOLDOWN_MS - elapsed),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -949,7 +1033,7 @@ mod tests {
 
     fn bt(power: Power, connected: &[&str]) -> BluetoothSnapshot {
         let connected: Vec<String> = connected.iter().map(|s| s.to_string()).collect();
-        BluetoothSnapshot { available: true, power, devices: rf_win::sysstatus::bluetooth::devices_of(Vec::new(), &connected), connected }
+        BluetoothSnapshot { available: true, power, devices: rf_win::sysstatus::bluetooth::devices_of(Vec::new(), &connected), connected, version: None }
     }
 
     fn bat(percent: Option<u8>, charging: bool, on_ac: bool, saver: bool) -> BatterySnapshot {
@@ -958,7 +1042,30 @@ mod tests {
 
     fn wifi(power: Power, nets: &[(&str, u8, bool)]) -> WifiSnapshot {
         let networks = nets.iter().map(|(ssid, bars, connected)| rf_win::sysstatus::wifi::Network { ssid: ssid.to_string(), bars: *bars, secured: true, profile: None, connected: *connected, auth: rf_win::sysstatus::wifi::Auth::Wpa2 }).collect();
-        WifiSnapshot { available: true, power, networks, listing: Listing::Ok }
+        WifiSnapshot { available: true, power, networks, listing: Listing::Ok, standard: None, card_generation: None }
+    }
+
+    /// The tiles name the Wi-Fi standard of the connection in use and the Bluetooth adapter's version.
+    #[test]
+    fn the_titles_name_the_wifi_standard_in_use_and_the_bluetooth_version() {
+        use rf_win::sysstatus::wifi::Standard;
+        let mut w = wifi(Power::On, &[("Ev", 5, true)]);
+        assert_eq!((wifi_tag(&w), wifi_title(&w)), (None, "Wi-Fi".into()), "the standard not known: the plain name");
+        w.standard = Some(Standard { generation: 6, six_ghz: true });
+        assert_eq!((wifi_tag(&w), wifi_title(&w)), (Some("6E".into()), "Wi-Fi 6E".into()));
+        assert_eq!(wifi_text(&w, None, TR).title, "Wi-Fi", "the tile's name stays short: the tag stands beside it");
+        w.power = Power::Off;
+        assert_eq!(wifi_tag(&w), None, "off: no standard, whatever was last read");
+        w.card_generation = Some(7);
+        assert_eq!((wifi_tag(&w), wifi_title(&w)), (Some("7".into()), "Wi-Fi 7".into()), "off or not connected: the card's best");
+        w.power = Power::On;
+        assert_eq!(wifi_tag(&w), Some("6E".into()), "connected: the connection's, not the card's");
+        let mut b = bt(Power::On, &[]);
+        assert_eq!((bluetooth_tag(&b), bluetooth_title(&b)), (None, "Bluetooth".into()));
+        b.version = Some("5.4");
+        assert_eq!((bluetooth_tag(&b), bluetooth_title(&b)), (Some("5.4".into()), "Bluetooth 5.4".into()));
+        b.power = Power::Off;
+        assert_eq!(bluetooth_tag(&b), Some("5.4".into()), "the adapter's version, whether it is on or not");
     }
 
     #[test]
@@ -982,7 +1089,7 @@ mod tests {
     fn a_machine_with_a_wifi_radio_has_a_wifi_tile_and_the_cable_keeps_its_own() {
         let b = bt(Power::On, &[]);
         let off = wifi(Power::Off, &[]);
-        // on a cable with Wi-Fi off (the user's PC): the two radios, then the cable
+        // on a cable with Wi-Fi off (a desktop PC): the two radios, then the cable
         assert_eq!(tiles(Some(&net(Link::Ethernet, Reach::Internet)), Some(&off), Some(&b), None), vec![Tile::Wifi, Tile::Bluetooth, Tile::Network]);
         // on Wi-Fi, or on nothing: the network tile would repeat the Wi-Fi tile or say nothing, and is left out
         let on = wifi(Power::On, &[("Ev", 4, true)]);
@@ -1008,7 +1115,7 @@ mod tests {
 
     #[test]
     fn a_detail_takes_the_place_of_what_it_opens_over_and_the_panel_keeps_its_height() {
-        // the user's PC: three tiles (two rows), something playing, sound, brightness
+        // a typical desktop PC: three tiles (two rows), something playing, sound, brightness
         let all = Shown { tiles: 3, media: true, sound: true, brightness: 1, detail: None, ..Default::default() };
         let above = 2.0 * TILE_H + GAP + GAP + MEDIA_H;
         let below = MEDIA_H + GAP + SOUND_H + GAP + BRIGHTNESS_H;
@@ -1079,7 +1186,7 @@ mod tests {
         assert!(height_at(&small, 0.5) > height(&quiet) && height_at(&small, 0.5) < height(&small));
     }
 
-    /// "o panelde birinden biri veya daha fazlası eksik olabilir. orası dinamik çalışması lazım" (the user, 2026-11-15): whatever
+    /// The panel is dynamic: whatever
     /// a machine has and has not, a detail has a place, a folded detail is the panel without one, and an open one never makes the
     /// panel shorter.
     #[test]
@@ -1158,6 +1265,16 @@ mod tests {
         u.go(false, 6, false);
         assert_eq!((u.value(6), u.settled(6), u.opening()), (0.0, true, false));
         assert_eq!((Unfold::open().value(0), Unfold::open().settled(0), Unfold::open().opening()), (1.0, true, true));
+    }
+
+    #[test]
+    fn a_connected_device_says_which_of_its_sound_can_be_used() {
+        let keys = [(true, true), (true, false), (false, true), (false, false)].map(|(voice, music)| bt_connected_key(voice, music));
+        assert_eq!(keys, ["Bağlı · ses, müzik", "Bağlı · ses", "Bağlı · müzik", "Bağlı"]);
+        // each has its own English text
+        for (key, english) in keys.iter().zip(["Connected · voice, music", "Connected · voice", "Connected · music", "Connected"]) {
+            assert!(crate::i18n_en::EN.iter().any(|(tr, en)| tr == key && *en == english), "{key}");
+        }
     }
 
     #[test]
@@ -1410,6 +1527,12 @@ mod tests {
     fn the_network_tile_says_what_the_machine_is_connected_through_in_both_languages() {
         let eth = net(Link::Ethernet, Reach::Internet);
         assert_eq!(network_text(&eth, TR), TileText { title: "Ethernet".into(), subtitle: "Bağlı".into(), active: true });
+        // a PC with a wired card: its tile, which turns the card on and off
+        assert_eq!(wired_text(false, Some(&eth), TR), TileText { title: "Ethernet".into(), subtitle: "Kapalı".into(), active: false });
+        assert_eq!(wired_text(true, Some(&eth), TR).subtitle, "Bağlı");
+        assert!(wired_text(true, Some(&eth), TR).active);
+        assert_eq!(wired_text(true, Some(&net(Link::Ethernet, Reach::Local)), TR).subtitle, "İnternet yok");
+        assert_eq!(wired_text(true, None, TR).subtitle, "Bağlı değil", "on, with nothing on the cable");
         assert_eq!(network_text(&eth, EN), TileText { title: "Ethernet".into(), subtitle: "Connected".into(), active: true });
         let none = net(Link::Disconnected, Reach::None);
         assert_eq!(network_text(&none, TR), TileText { title: "Ağ".into(), subtitle: "Bağlı değil".into(), active: false });
@@ -1478,6 +1601,7 @@ mod tests {
     fn every_symbol_follows_its_state() {
         assert_eq!(network_icon(NetworkGlyph::Off), L::WifiOff);
         assert_eq!(network_icon(NetworkGlyph::Ethernet), L::EthernetPort);
+        assert_eq!(network_icon(NetworkGlyph::NoInternet), L::GlobeOff, "issue 1325: Windows' globe for no internet");
         let steps: Vec<L> = (0..=3).map(|s| network_icon(NetworkGlyph::WiFi(s))).collect();
         assert_eq!(steps, vec![L::WifiZero, L::WifiLow, L::WifiHigh, L::Wifi]);
         assert_eq!(volume_icon(VolumeGlyph::Muted), L::VolumeX);
@@ -1559,6 +1683,16 @@ mod tests {
     }
 
     #[test]
+    fn volume_chime_plays_at_once_past_cooldown_and_defers_rapid_steps() {
+        assert_eq!(volume_chime_delay(None), None);
+        assert_eq!(volume_chime_delay(Some(0)), Some(VOLUME_CHIME_COOLDOWN_MS));
+        assert_eq!(volume_chime_delay(Some(50)), Some(VOLUME_CHIME_COOLDOWN_MS - 50));
+        assert_eq!(volume_chime_delay(Some(VOLUME_CHIME_COOLDOWN_MS - 1)), Some(1));
+        assert_eq!(volume_chime_delay(Some(VOLUME_CHIME_COOLDOWN_MS)), None);
+        assert_eq!(volume_chime_delay(Some(VOLUME_CHIME_COOLDOWN_MS + 500)), None);
+    }
+
+    #[test]
     fn every_turkish_text_the_model_uses_has_an_english_pair() {
         // (tr_en panics on a missing pair; this walks every state)
         for link in [Link::Disconnected, Link::Ethernet, Link::WiFi { name: "a".into(), bars: 4 }, Link::Cellular, Link::Other] {
@@ -1592,5 +1726,26 @@ mod mixer_tests {
         assert_eq!(mixer_rows(0), 2, "nothing plays: a line that says so, and the way to Windows' page");
         assert_eq!(mixer_rows(1), 2);
         assert_eq!(mixer_rows(5), 6);
+    }
+}
+
+#[cfg(test)]
+mod battery_tone_tests {
+    use super::{BatteryTone, battery_tone};
+    use rf_win::sysstatus::power::BatterySnapshot;
+
+    fn b(percent: u8, charging: bool, on_ac: bool) -> BatterySnapshot {
+        BatterySnapshot { present: true, percent: Some(percent), charging, on_ac, ..Default::default() }
+    }
+
+    /// A user on Discord (2026-12-05): the white icon gave no warning before the laptop ran out.
+    #[test]
+    fn the_battery_turns_orange_then_red_only_on_the_battery() {
+        assert_eq!(battery_tone(&b(80, false, false)), BatteryTone::Plain);
+        assert_eq!(battery_tone(&b(25, false, false)), BatteryTone::Low);
+        assert_eq!(battery_tone(&b(15, false, false)), BatteryTone::Critical);
+        assert_eq!(battery_tone(&b(10, true, true)), BatteryTone::Charging, "charging wins over low");
+        assert_eq!(battery_tone(&b(10, false, true)), BatteryTone::Plain, "plugged in but not charging: not a warning");
+        assert_eq!(battery_tone(&BatterySnapshot { present: true, ..Default::default() }), BatteryTone::Plain, "no reading");
     }
 }

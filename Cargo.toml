@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/rf-core", "crates/rf-win", "crates/rf-app", "crates/rf-nearby", "crates/rf-archive", "crates/rf-dialog", "crates/rf-shellguard", "crates/rf-player", "crates/rustdecoder", "tools/gpustress"]
+members = ["crates/rf-core", "crates/rf-win", "crates/rf-app", "crates/rf-nearby", "crates/rf-archive", "crates/rf-dialog", "crates/rf-shellguard", "crates/rf-elevate", "crates/rf-launcher", "crates/rf-player", "crates/rustdecoder", "crates/rf-jxl", "crates/rf-convert", "tools/gpustress"]
 # The macOS app (Swift in macos/, its Rust bridge in crates/rf-mac) is built on the Mac only, as a workspace of its own.
 exclude = ["crates/rf-mac", "macos", "vendor/velopack"]
 
 [workspace.package]
-# fork versions: the original's 0.9.3 → 0.9.301, 0.9.302, … (above it, so updates from this fork's releases take)
-version = "0.9.301"
+# fork versions: the original's X.Y.Z -> X.Y.(Z*100+N): 0.9.3 -> 0.9.301, 1.2.0 -> 1.2.1, 1.2.1 -> 1.2.101 (they must grow, so updates from this fork's releases take)
+version = "1.2.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -22,13 +22,14 @@ filmcraft-media = { git = "https://github.com/storytold/filmcraft", rev = "c2f65
 filmcraft-codecs = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
 filmcraft-frame = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
 filmcraft-color = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
+filmcraft-opus = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
 filmcraft-time = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
-gpui-kit = "0.9.0"
+# (exactly this version: a newer one asks for a newer gpui-pre-windows, which our fork below would then no longer replace)
+gpui-kit = "=0.9.0"
 anyhow = "1"
 thiserror = "2"
 log = "0.4"
 parking_lot = "0.12"
-smallvec = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
@@ -40,13 +41,13 @@ image = { version = "0.25", default-features = false }
 rayon = "1"
 dirs = "6"
 chrono = "0.4"
-natord = "1"
 md-5 = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"
 crc32fast = "1"
 regex = "1"
 rf-archive = { path = "crates/rf-archive" }
+rf-convert = { path = "crates/rf-convert" }
 tar = { version = "0.4", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 zstd = { version = "0.14", default-features = false, features = ["zstdmt"] }
@@ -60,8 +61,14 @@ hadris-storage = "3.0.0-rc.3"
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz", "encoder"] }
 windows = { version = "0.62", features = [
     "Data_Pdf",
+    # Windows.Media.Ocr: the text in a picture, read on this PC in the user's installed languages (rf-win ocr.rs)
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
     # Windows.Graphics.Capture: the glass's screen capture that leaves chosen windows out of one capture only (glass/wgc.rs)
     "Foundation_Collections",
+    # (the Store edition asks the Store for its own update: rf_win::package::store_update_available)
+    "Services_Store",
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
@@ -111,6 +118,8 @@ windows = { version = "0.62", features = [
     "Win32_System_StationsAndDesktops",
     "Win32_Storage_EnhancedStorage",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_TextServices",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_WinTrust",
@@ -120,6 +129,7 @@ windows = { version = "0.62", features = [
     "Win32_Security_Authentication_Identity",
     # the shell host: the session number of a process (the single-instance names of the dock / shell group carry it)
     "Win32_System_RemoteDesktop",
+    "Win32_System_RestartManager",
     # the dock's control centre: Core Audio (volume, devices), the system media session, network / radio / Bluetooth state, battery,
     # and DDC/CI brightness
     "Win32_Media_Audio_Endpoints",
@@ -135,6 +145,8 @@ windows = { version = "0.62", features = [
     # the share sheet for our windows (rf-win share.rs, issue 48)
     "ApplicationModel_DataTransfer",
     "Storage_Search",
+    # opening a file in a packaged app with its folder (rf-win neighbours.rs, issue 70)
+    "System",
     "Networking_Connectivity",
     "Devices_Radios",
     # the dock's weather from the PC's approximate position (rf-win weather_location.rs)
@@ -179,6 +191,10 @@ debug = false
 [profile.dev.package.rf-core]
 opt-level = 2
 
+# so do the decoders' (a 4K DNxHR frame unoptimized: 5 fps on a Ryzen 5 5600G, under the speed tests' limit)
+[profile.dev.package.rustdecoder]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"
@@ -201,4 +217,4 @@ incremental = true
 # Velopack with one change: its downloads trust the Windows certificate store (issue 121), see vendor/velopack/VENDORED.md
 velopack = { path = "vendor/velopack" }
 # our fork of GPUI's Windows layer (GPU/CPU hot-swap renderer), see its FORK.md
-gpui-pre-windows = { git = "https://github.com/gelenmedya/gpui-pre-windows", rev = "4aa6e83de4758afb31a1feed42467facad2ab7a7" }
+gpui-pre-windows = { git = "https://github.com/gelenmedya/gpui-pre-windows", rev = "2db16dabfd5cba5b61da3ee512605d5e7150f6c8" }

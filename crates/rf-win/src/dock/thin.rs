@@ -19,13 +19,17 @@
 //!    dock: [`docked_under`]).
 //! 5. [`Squeeze`]: the numbers of every moment between thin and full, and [`glass_height_px`] for the device pixels.
 
+use super::hover::Slot;
+use super::magnify::Frame;
 use super::layout::{ICON_REST, MARGIN_BOTTOM, MIDDLE_HEIGHT, MIDDLE_RESERVE, Rect, SIDE_HEIGHT, px};
 
 /// The thin dock's glass height: the side islands', so the three stand on one line and are one height.
 pub const THIN_HEIGHT: f32 = SIDE_HEIGHT;
 /// An icon of the thin dock, dock units. With the running mark below it (the same 7 and 4 as at full size) it fills the 48 units the
-/// glass has: 12 under the icon's foot, 30 of icon, 6 over its head (`the_icon_and_its_mark_fit_the_thin_glass`).
-pub const THIN_ICON: f32 = 30.0;
+/// glass has: 12 under the icon's foot, 26 of icon, 10 over its head (`the_icon_and_its_mark_fit_the_thin_glass`). It was 30, which
+/// left 6 over the head against 12 under the foot (issue 185: "when the taskbar shrinks the space is less compared to the space
+/// under the icons").
+pub const THIN_ICON: f32 = 26.0;
 /// What the application desktop toolbar reserves while the dock is thin: the thin glass and the margin above and below it, as the full
 /// band is the full glass and its margins (`layout::RESERVED_HEIGHT`).
 pub const THIN_RESERVED_HEIGHT: f32 = THIN_HEIGHT + 2.0 * MARGIN_BOTTOM;
@@ -90,6 +94,36 @@ impl Squeeze {
         Squeeze { grow: g, glass_h: lerp(THIN_HEIGHT, MIDDLE_HEIGHT, g), icon: lerp(THIN_ICON / ICON_REST, 1.0, g) }
     }
 
+    /// How much width the icons give back at this squeeze. Separators and gaps keep their existing widths.
+    pub fn removed_width(&self, slots: &[Slot], spans: &[(f32, f32)]) -> f32 {
+        slots.iter().zip(spans).filter(|(slot, _)| **slot == Slot::Icon).map(|(_, &(_, w))| w * (1.0 - self.icon)).sum()
+    }
+
+    /// Contract the row around its centre, preserving its gaps and edge padding even on a narrow display.
+    pub fn compact_frame(&self, frame: &Frame, slots: &[Slot]) -> Frame {
+        if self.is_full() {
+            return frame.clone();
+        }
+        let removed = self.removed_width(slots, &frame.spans);
+        let mut shift = removed / 2.0;
+        let spans = frame.spans.iter().zip(slots).map(|(&(x, w), slot)| {
+            let next_w = if *slot == Slot::Icon { w * self.icon } else { w };
+            let next_x = x + shift;
+            shift -= w - next_w;
+            (next_x, next_w)
+        }).collect();
+        Frame { spans, left: frame.left + removed / 2.0, width: frame.width - removed }
+    }
+
+    /// Map a cursor in the compact row back into the full resting row for the existing magnification bell.
+    pub fn rest_pointer_x(&self, x: f32, width: f32, slots: &[Slot], rest: &[(f32, f32)]) -> f32 {
+        if self.is_full() {
+            return x;
+        }
+        let compact = width - self.removed_width(slots, rest);
+        if compact > 0.0 { width / 2.0 + (x - width / 2.0) * width / compact } else { x }
+    }
+
     pub fn is_full(&self) -> bool {
         self.grow >= 1.0
     }
@@ -117,19 +151,47 @@ pub fn thin_glass(full: Rect, unit: f32) -> Rect {
 
 // ---------------------------------------------------------------- near
 
-/// The area in which the pointer makes the thin dock grow: the thin glass and the band around it, `NEAR_SIDE` to each side, from
-/// `NEAR_ABOVE` above the band's top edge down to the bottom of the monitor, less the two side islands (the pointer on the Start button
-/// or the clock is not on the dock).
+/// Where the pointer counts as near the thin dock. Two areas, as the Mac's dock has them (issue 209: the dock grew while the pointer was
+/// still above it, on its way to a button of the window over it):
+/// * `enter`: what makes the thin dock grow: the thin glass itself and the margin under it, down to the monitor's last row (a pointer
+///   thrown at the screen's bottom edge lands there).
+/// * `near`: what keeps the grown dock grown: the thin glass and the band around it, `NEAR_SIDE` to each side, from `NEAR_ABOVE` above
+///   the band's top edge down to the bottom of the monitor, which holds the whole of the grown glass and its grown icons.
+///
+/// Neither holds the two side islands (the pointer on the Start button or the clock is not on the dock).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Zone {
     pub near: Rect,
+    pub enter: Rect,
     pub left: Rect,
     pub right: Rect,
+    /// [`INTENT_SLACK`] in device px for this dock.
+    pub slack: i32,
 }
 
 impl Zone {
+    /// Restrict entry to the actual compact row while retaining the full-width region for a grown dock.
+    pub fn set_entry_width(&mut self, full: Rect, width: i32) {
+        let width = width.clamp(0, full.width().max(0));
+        let left = full.left + (full.width() - width) / 2;
+        self.enter.left = left;
+        self.enter.right = left + width;
+    }
+
+    /// The pointer is in the area that keeps a grown dock grown.
     pub fn contains(&self, x: i32, y: i32) -> bool {
         self.near.contains(x, y) && !self.left.contains(x, y) && !self.right.contains(x, y)
+    }
+
+    /// The pointer is in the area that makes a thin dock grow.
+    pub fn enters(&self, x: i32, y: i32) -> bool {
+        self.enter.contains(x, y) && !self.left.contains(x, y) && !self.right.contains(x, y)
+    }
+
+    /// Whether the pointer counts as near, for a dock that is (`near`) or is not near at the moment: the small area to become near, the
+    /// large one to stay near.
+    pub fn holds(&self, x: i32, y: i32, near: bool) -> bool {
+        if near { self.contains(x, y) } else { self.enters(x, y) }
     }
 }
 
@@ -144,7 +206,47 @@ pub fn zone(full: Rect, left: Rect, right: Rect, monitor: Rect, unit: f32) -> Zo
         top: (thin.top - px(NEAR_ABOVE, unit)).max(monitor.top),
         bottom: monitor.bottom,
     };
-    Zone { near, left, right }
+    let enter = Rect { bottom: monitor.bottom, ..thin };
+    Zone { near, enter, left, right, slack: px(INTENT_SLACK, unit) }
+}
+
+// ---------------------------------------------------------------- the pointer that means it
+
+/// How far the pointer may drift (units at 100 %), and for how long it has to keep within that, before it counts as having come
+/// to the thin dock.
+///
+/// WHY. A thin dock grew the moment the pointer was over its glass, so it also grew for a pointer that was only on its way across
+/// the bottom of the screen (to a window's status bar, to the other monitor, to a corner): a flash of the full dock over the
+/// window each time. A pointer that MEANS the dock slows down on it. So the dock grows once the pointer has stayed within 5 units
+/// of one place for 50 ms, or at once for a press. Crossing at speed never does that: at a look every 16 ms a pointer faster
+/// than about 100 units a second leaves the 5 units before the 50 ms are over. Staying grown is not judged this way (the large
+/// area and no wait, as before): only the coming.
+pub const INTENT_SLACK: f32 = 5.0;
+pub const INTENT_MS: u64 = 50;
+
+/// Where the pointer has been resting, and since when.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Intent {
+    rest: Option<(i32, i32, u64)>,
+}
+
+impl Intent {
+    /// One look at the pointer at `now` (ms) while it is in the area that makes a thin dock grow. True once it has kept within
+    /// `slack` px of one place for [`INTENT_MS`].
+    pub fn inside(&mut self, now: u64, x: i32, y: i32, slack: i32) -> bool {
+        match self.rest {
+            Some((rx, ry, since)) if (x - rx).abs() <= slack && (y - ry).abs() <= slack => now.saturating_sub(since) >= INTENT_MS,
+            _ => {
+                self.rest = Some((x, y, now));
+                false
+            }
+        }
+    }
+
+    /// The pointer is not in that area (or the dock is grown already): the next coming is measured anew.
+    pub fn outside(&mut self) {
+        self.rest = None;
+    }
 }
 
 // ---------------------------------------------------------------- thin or full
@@ -229,7 +331,7 @@ impl Follower {
 /// WHY IT DOES NOT FOLLOW THE WINDOWS. It did until 2026-11-13: the full band, and the thin one while a maximised window was there.
 /// But a window is maximised INTO the work area of that moment. With the full band in force it stopped at the full band's edge; the
 /// dock went thin, the band followed, and the window had to be moved a second time into the room the dock had given up. The user saw
-/// a gap under the window that closed a moment later ("böyle boşluk oluyor sonra kapanıyor ... 2 adımda kapanıyor"). No wait is short
+/// a gap under the window that closed a moment later. No wait is short
 /// enough for that: the first size is the system's and it is there before any event about it. With the thin band in force beforehand
 /// the window arrives where it stays, and nothing is moved afterwards: not that window, not the other maximised ones, not the
 /// desktop's icons.
@@ -285,6 +387,7 @@ pub struct Model {
     pub inputs: Inputs,
     follower: Follower,
     band: BandRule,
+    intent: Intent,
 }
 
 /// What [`Model::look`] answers.
@@ -337,6 +440,29 @@ impl Model {
         self.inputs.near = near;
         self.inputs.open = open;
         changed
+    }
+
+    /// [`Model::observe`] for a look that knows where the pointer is: a pointer in the area that makes a thin dock grow counts as
+    /// near only once it has come to rest there ([`Intent`]) or a button is pressed. `at`: the pointer, `inside` as for `observe`,
+    /// `slack`: the zone's. Returns whether `near` or `open` changed, and whether a pointer is being waited on (the caller looks
+    /// again soon then: a pointer that has stopped sends no more events).
+    pub fn observe_pointer(&mut self, now: u64, at: Option<(i32, i32)>, inside: Option<bool>, button: bool, open: bool, slack: i32) -> (bool, bool) {
+        let mut waiting = false;
+        let inside = match (inside, at) {
+            (Some(true), Some((x, y))) if self.inputs.maximized && !self.inputs.near => {
+                if button || self.intent.inside(now, x, y, slack) {
+                    Some(true)
+                } else {
+                    waiting = true;
+                    Some(false)
+                }
+            }
+            (other, _) => {
+                self.intent.outside();
+                other
+            }
+        };
+        (self.observe(inside, button, open), waiting)
     }
 
     /// The setting was switched off: the dock of today, at once, and the full band back. True: the band was the thin one, so it
@@ -434,6 +560,49 @@ mod tests {
         assert_eq!(f.step(1_000, on(true, false, false)), Verdict { thin: true, wake_at: None });
         // and it stays thin as long as nothing changes
         assert_eq!(f.step(60_000, on(true, false, false)), Verdict { thin: true, wake_at: None });
+    }
+
+    /// (the user, 2026-12-04: a wrong hover on the dock; "5 points and 50 ms")
+    #[test]
+    fn a_pointer_that_only_crosses_the_thin_dock_does_not_grow_it_and_one_that_rests_or_presses_does() {
+        let thin = || {
+            let mut m = Model::new();
+            m.inputs.enabled = true;
+            m.inputs.maximized = true;
+            m
+        };
+        // crossing: 12 px at every look, a look every 16 ms
+        let mut m = thin();
+        for k in 0..8u64 {
+            assert_eq!(m.observe_pointer(k * 16, Some((100 + 12 * k as i32, 500)), Some(true), false, false, 5), (false, true), "look {k}");
+        }
+        assert!(!m.inputs.near);
+        // a slow drift across (2 px a look, 125 px a second) leaves the 5 px before the 50 ms are over each time
+        for k in 0..20u64 {
+            m.observe_pointer(200 + k * 16, Some((100 + 2 * k as i32, 500)), Some(true), false, false, 5);
+        }
+        assert!(!m.inputs.near);
+        // it leaves, comes again and rests: within 5 px for 50 ms
+        assert_eq!(m.observe_pointer(900, Some((300, 100)), Some(false), false, false, 5), (false, false));
+        assert_eq!(m.observe_pointer(1_000, Some((100, 500)), Some(true), false, false, 5), (false, true));
+        assert_eq!(m.observe_pointer(1_016, Some((102, 501)), Some(true), false, false, 5), (false, true));
+        assert_eq!(m.observe_pointer(1_032, Some((103, 500)), Some(true), false, false, 5), (false, true));
+        assert_eq!(m.observe_pointer(1_050, Some((103, 500)), Some(true), false, false, 5), (true, false), "at rest for 50 ms: near");
+        assert!(m.inputs.near);
+        // once grown it stays near as before: anywhere in the large area, with no wait
+        assert_eq!(m.observe_pointer(1_066, Some((400, 440)), Some(true), false, false, 5), (false, false));
+        assert!(m.inputs.near);
+        // gone thin again, the next coming is measured anew
+        assert_eq!(m.observe_pointer(1_100, Some((400, 100)), Some(false), false, false, 5), (true, false));
+        assert_eq!(m.observe_pointer(1_116, Some((103, 500)), Some(true), false, false, 5), (false, true));
+        // a press on the thin dock is meant at once
+        let mut p = thin();
+        assert_eq!(p.observe_pointer(0, Some((100, 500)), Some(true), true, false, 5), (true, false));
+        assert!(p.inputs.near);
+        // with no window on the band nothing is near, as before
+        let mut off = Model::new();
+        off.inputs.enabled = true;
+        assert_eq!(off.observe_pointer(0, Some((100, 500)), Some(true), false, false, 5), (false, false));
     }
 
     #[test]
@@ -841,6 +1010,8 @@ mod tests {
         const { assert!(BASELINE - DOT_DROP - DOT_HEIGHT >= 0.0) };
         const { assert!(BASELINE + THIN_ICON < THIN_HEIGHT) };
         const { assert!(THIN_HEIGHT - (BASELINE + THIN_ICON) >= 4.0) };
+        // (and about as much room over the head as under the foot, where the mark is: issue 185)
+        const { assert!(BASELINE - (THIN_HEIGHT - (BASELINE + THIN_ICON)) <= 2.0) };
         // the same at every dock size: all of it scales with the unit, and a device pixel of rounding cannot push the icon out
         for unit in [0.85, 1.0, 1.2, 1.4, 1.5 * 1.4] {
             let glass = px(THIN_HEIGHT, unit);
@@ -886,6 +1057,24 @@ mod tests {
         for (x, y) in [(grown.left, grown.top), (grown.right - 1, grown.top), (grown.left, grown.bottom - 1), (grown.right - 1, grown.bottom - 1)] {
             assert!(z.contains(x, y), "({x},{y})");
         }
+    }
+
+    #[test]
+    fn the_thin_dock_grows_only_when_the_pointer_is_on_it_and_stays_grown_over_the_grown_dock() {
+        let monitor = Rect::new(0, 0, 2560, 1440);
+        let i = layout::islands(monitor, 1.0, W);
+        let z = zone(i.middle, i.left, i.right, monitor, 1.0);
+        let thin = thin_glass(i.middle, 1.0);
+        // above the thin glass, where the grown dock will be: not enough to grow it (issue 209)
+        assert!(!z.holds(1280, thin.top - 1, false) && !z.holds(1280, thin.top - 30, false));
+        // nor beside it, in the room the glass widens into
+        assert!(!z.holds(thin.left - 10, 1400, false));
+        // on the thin glass, or under it at the screen's edge: it grows
+        assert!(z.holds(1280, thin.top, false) && z.holds(1280, 1420, false) && z.holds(1280, 1439, false));
+        // grown, it stays grown wherever the grown dock and its grown icons are
+        assert!(z.holds(1280, thin.top - 30, true) && z.holds(thin.left - 10, 1400, true));
+        // and the side islands never count
+        assert!(!z.enters(i.left.left + 5, i.left.top + 24));
     }
 
     #[test]

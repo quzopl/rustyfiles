@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use super::machine::Combo;
+use crate::shellhost::input_panel::View;
 use crate::switcher::chord::{Dir, Effect, Scope};
 
 /// What the callback posts. Plain `Copy` data that fits in one `u32`.
@@ -19,7 +20,7 @@ pub enum Posted {
     /// The layer lost track of the chord (it stood down or was switched off in the middle of one, the hook was installed again, or
     /// the queue overflowed): the switcher, if one is open, is to be closed.
     Lost,
-    /// A chord of ours (Win+E, Win+D, Win+Shift+S) was pressed and its key was taken.
+    /// A chord of ours (Win+E, Win+D, Win+R, Win+Shift+S) was pressed and its key was taken.
     WinCombo(Combo),
 }
 
@@ -30,7 +31,11 @@ const CODE_COMBO_DESKTOP: u32 = 4;
 const CODE_COMBO_SNIP: u32 = 5;
 /// Win+1 .. Win+9: this and the eight after it.
 const CODE_COMBO_APP: u32 = 6;
-const CODE_CHORD: u32 = 0x10;
+const CODE_COMBO_EMOJI: u32 = 15;
+const CODE_COMBO_CLIPBOARD: u32 = 16;
+/// Win+R: Windows' Run dialog (issue 1075).
+const CODE_COMBO_RUN: u32 = 17;
+const CODE_CHORD: u32 = 0x20;
 
 fn effect_code(e: Effect) -> u32 {
     match e {
@@ -69,7 +74,10 @@ impl Posted {
             Posted::Lost => CODE_LOST,
             Posted::WinCombo(Combo::Explorer) => CODE_COMBO_EXPLORER,
             Posted::WinCombo(Combo::Desktop) => CODE_COMBO_DESKTOP,
+            Posted::WinCombo(Combo::Run) => CODE_COMBO_RUN,
             Posted::WinCombo(Combo::Snip) => CODE_COMBO_SNIP,
+            Posted::WinCombo(Combo::InputPanel(View::Emoji)) => CODE_COMBO_EMOJI,
+            Posted::WinCombo(Combo::InputPanel(View::Clipboard)) => CODE_COMBO_CLIPBOARD,
             Posted::WinCombo(Combo::App(n)) => CODE_COMBO_APP + u32::from(n.min(8)),
             Posted::Chord { effect, seq } => (u32::from(seq) << 16) | (CODE_CHORD + effect_code(effect)),
         }
@@ -81,7 +89,10 @@ impl Posted {
             CODE_LOST => Some(Posted::Lost),
             CODE_COMBO_EXPLORER => Some(Posted::WinCombo(Combo::Explorer)),
             CODE_COMBO_DESKTOP => Some(Posted::WinCombo(Combo::Desktop)),
+            CODE_COMBO_RUN => Some(Posted::WinCombo(Combo::Run)),
             CODE_COMBO_SNIP => Some(Posted::WinCombo(Combo::Snip)),
+            CODE_COMBO_EMOJI => Some(Posted::WinCombo(Combo::InputPanel(View::Emoji))),
+            CODE_COMBO_CLIPBOARD => Some(Posted::WinCombo(Combo::InputPanel(View::Clipboard))),
             c @ CODE_COMBO_APP..=14 => Some(Posted::WinCombo(Combo::App((c - CODE_COMBO_APP) as u8))),
             c if c >= CODE_CHORD => effect_of(c - CODE_CHORD).map(|effect| Posted::Chord { effect, seq: (v >> 16) as u16 }),
             _ => None,
@@ -176,7 +187,13 @@ mod tests {
         assert_eq!(Posted::decode(Posted::Lost.encode()), Some(Posted::Lost));
         assert_eq!(Posted::decode(Posted::WinCombo(Combo::Explorer).encode()), Some(Posted::WinCombo(Combo::Explorer)));
         assert_eq!(Posted::decode(Posted::WinCombo(Combo::Desktop).encode()), Some(Posted::WinCombo(Combo::Desktop)));
+        assert_eq!(Posted::decode(Posted::WinCombo(Combo::Run).encode()), Some(Posted::WinCombo(Combo::Run)));
+        assert!(Posted::WinCombo(Combo::Run).encode() < CODE_CHORD, "Run stays below the chords' codes");
         assert_eq!(Posted::decode(Posted::WinCombo(Combo::Snip).encode()), Some(Posted::WinCombo(Combo::Snip)));
+        for view in [View::Emoji, View::Clipboard] {
+            let p = Posted::WinCombo(Combo::InputPanel(view));
+            assert_eq!(Posted::decode(p.encode()), Some(p));
+        }
         for effect in every_effect() {
             for seq in [0u16, 1, 2, 40_000, u16::MAX] {
                 let p = Posted::Chord { effect, seq };

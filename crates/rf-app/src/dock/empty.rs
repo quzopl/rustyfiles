@@ -7,7 +7,7 @@
 //! mark under an icon is part of the icon (the user sees it as the icon's): a right click on it is the icon's, see [`IconBox`].
 
 use rf_win::dock::empty_spot::{self, Box4};
-use rf_win::dock::layout::{RADIUS, SIDE_HEIGHT};
+use rf_win::dock::layout::{radius, SIDE_HEIGHT};
 use rf_win::dock::tray_strip as ts;
 
 use super::plan;
@@ -58,10 +58,12 @@ pub fn right_controls(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32
     let mut x = plan::SIDE_PAD;
     if let Some(t) = tray {
         for j in 0..t.visible {
-            out.push([x + j as f32 * ts::cell_w(), y(ts::CELL), ts::cell_w(), ts::CELL]);
+            // (one or two rows: `ts::cell_box`, in a block `ts::strip_h()` high centred in the island)
+            let [bx, by, bw, bh] = ts::cell_box(j);
+            out.push([x + bx, y(ts::strip_h()) + by, bw, bh]);
         }
         if t.chevron {
-            out.push([x + t.visible as f32 * ts::cell_w(), y(ts::CELL), ts::CHEVRON_W, ts::CELL]);
+            out.push([x + ts::chevron_x(t.visible), y(ts::CELL), ts::CHEVRON_W, ts::CELL]);
         }
         x += tray_extra;
     }
@@ -83,7 +85,7 @@ pub fn right_controls(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32
 pub fn side_is_empty(width: f32, height: f32, controls: &[Box4], point: (f32, f32)) -> bool {
     let down = (height - SIDE_HEIGHT) / 2.0;
     let moved: Vec<Box4> = controls.iter().map(|b| [b[0], b[1] + down, b[2], b[3]]).collect();
-    empty_spot::is_empty([0.0, 0.0, width, height], RADIUS, &moved, point)
+    empty_spot::is_empty([0.0, 0.0, width, height], radius(), &moved, point)
 }
 
 /// One icon of the middle island as a right click sees it: the icon's own square and, under it, the strip down to the running mark's
@@ -111,7 +113,7 @@ impl IconBox {
 /// glass too).
 pub fn middle_is_empty(glass: Box4, icons: &[IconBox], point: (f32, f32)) -> bool {
     let wholes: Vec<Box4> = icons.iter().map(IconBox::whole).collect();
-    empty_spot::is_empty(glass, RADIUS, &wholes, point)
+    empty_spot::is_empty(glass, radius(), &wholes, point)
 }
 
 /// The icon whose running-mark strip `point` is on (not on its square, which has its own click): a right click there opens that icon's

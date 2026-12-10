@@ -17,7 +17,9 @@ struct MenuBuilder {
 
     /// The row of icon buttons at the top (Cut, Copy, Paste, Rename, Share, Delete…); the
     /// shortcut is in each button's tooltip.
-    func quick(_ buttons: [(icon: String, tip: String, enabled: Bool, action: () -> Void)]) {
+    func quick(_ all: [(icon: String, tip: String, enabled: Bool, action: () -> Void)]) {
+        // Settings › Right-click menu › Properties off: its button leaves the row
+        let buttons = AppSettings.shows(.properties) ? all : all.filter { $0.icon != "wrench" }
         guard !buttons.isEmpty else { return }
         let item = NSMenuItem()
         item.view = QuickRowView(buttons)
@@ -98,7 +100,7 @@ enum MenuActions {
     }
 
     static func openInTerminal(_ dir: URL) {
-        guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else { return }
+        guard let terminal = Terminals.app() else { return }
         NSWorkspace.shared.open([dir], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
     }
 
@@ -192,10 +194,11 @@ enum MenuActions {
 
 extension FileOps {
     /// "name alias" next to the item, as Finder's Make Alias; " 2", " 3"… when taken.
-    static func makeAlias(_ url: URL) throws -> URL {
+    /// `dir`: where the alias goes (a right-button drop's "Make alias here"); else next to the item.
+    static func makeAlias(_ url: URL, in dir: URL? = nil) throws -> URL {
         let data = try url.bookmarkData(options: .suitableForBookmarkFile, includingResourceValuesForKeys: nil, relativeTo: nil)
         let base = url.lastPathComponent + " " + String(localized: "alias")
-        let dest = unique(base, ext: "", in: url.deletingLastPathComponent())
+        let dest = unique(base, ext: "", in: dir ?? url.deletingLastPathComponent())
         try URL.writeBookmarkData(data, to: dest)
         return dest
     }
@@ -236,5 +239,32 @@ extension FileOps {
         let dir = urls[0].deletingLastPathComponent()
         let base = urls.count == 1 ? urls[0].deletingPathExtension().lastPathComponent : dir.lastPathComponent
         return unique(base.isEmpty ? String(localized: "Archive") : base, ext: ext, in: dir)
+    }
+}
+
+/// Settings › Advanced › Developer tools › Terminal: the terminals installed, and the one chosen.
+@MainActor
+enum Terminals {
+    static let known: [(id: String, name: String)] = [
+        ("com.apple.Terminal", "Terminal"), ("com.googlecode.iterm2", "iTerm2"), ("com.mitchellh.ghostty", "Ghostty"),
+        ("dev.warp.Warp-Stable", "Warp"), ("com.github.wez.wezterm", "WezTerm"), ("net.kovidgoyal.kitty", "kitty"),
+        ("org.alacritty", "Alacritty"), ("co.zeit.hyper", "Hyper"), ("com.raphaelamorim.rio", "Rio"),
+    ]
+
+    /// The choices: Terminal first (as ""), the other installed ones, and an app chosen by hand.
+    static func options() -> [(String, String)] {
+        var out: [(String, String)] = [("", "Terminal")]
+        for t in known.dropFirst() where NSWorkspace.shared.urlForApplication(withBundleIdentifier: t.id) != nil { out.append((t.id, t.name)) }
+        let chosen = AppSettings.terminalApp
+        if chosen.hasPrefix("/") { out.append((chosen, FileManager.default.displayName(atPath: chosen))) }
+        return out
+    }
+
+    /// The app to open folders in; Terminal when the chosen one is gone.
+    static func app() -> URL? {
+        let chosen = AppSettings.terminalApp
+        if chosen.hasPrefix("/"), FileManager.default.fileExists(atPath: chosen) { return URL(fileURLWithPath: chosen) }
+        if !chosen.isEmpty, let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: chosen) { return u }
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal")
     }
 }

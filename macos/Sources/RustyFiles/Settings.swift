@@ -13,14 +13,69 @@ enum AppSettings {
     enum Theme: String, CaseIterable { case system, light, dark, black }
     enum DateStyle: String, CaseIterable { case app, system, universal }
 
-    /// The interface language: "system" follows macOS (Turkish on a Turkish Mac, else English),
-    /// or "en" / "tr". Kept as the app's own AppleLanguages, read when it starts.
+    /// The interface's languages, as the Windows app has them (49): Apple's code and the
+    /// language's own name.
+    static let languages: [(String, String)] = [
+        ("en", "English"),
+        ("en-GB", "English (UK)"),
+        ("tr", "Türkçe"),
+        ("af", "Afrikaans"),
+        ("ar", "العربية"),
+        ("be", "Беларуская"),
+        ("bg", "Български"),
+        ("ca", "Català"),
+        ("cs", "Čeština"),
+        ("da", "Dansk"),
+        ("de", "Deutsch"),
+        ("el", "Ελληνικά"),
+        ("es", "Español (España)"),
+        ("es-419", "Español (Latinoamérica)"),
+        ("fa", "فارسی"),
+        ("fi", "Suomi"),
+        ("fil", "Filipino"),
+        ("fr", "Français"),
+        ("he", "עברית"),
+        ("hi", "हिन्दी"),
+        ("hr", "Hrvatski"),
+        ("hu", "Magyar"),
+        ("hy", "Հայերեն"),
+        ("id", "Bahasa Indonesia"),
+        ("it", "Italiano"),
+        ("ja", "日本語"),
+        ("ka", "ქართული"),
+        ("km", "ខ្មែរ"),
+        ("ko", "한국어"),
+        ("lt", "Lietuvių"),
+        ("lv", "Latviešu"),
+        ("ms", "Bahasa Melayu"),
+        ("nb", "Norsk bokmål"),
+        ("nl", "Nederlands"),
+        ("pl", "Polski"),
+        ("pt-BR", "Português (Brasil)"),
+        ("pt-PT", "Português (Portugal)"),
+        ("ro", "Română"),
+        ("ru", "Русский"),
+        ("sk", "Slovenčina"),
+        ("sq", "Shqip"),
+        ("sr", "Српски"),
+        ("sv", "Svenska"),
+        ("ta", "தமிழ்"),
+        ("th", "ไทย"),
+        ("uk", "Українська"),
+        ("vi", "Tiếng Việt"),
+        ("zh-Hans", "简体中文"),
+        ("zh-Hant", "繁體中文"),
+    ]
+
+    /// The interface language: "system" follows macOS (the first of its languages the app
+    /// has, else English), or one of `languages`. Kept as the app's own AppleLanguages, read
+    /// when it starts.
     static var language: String {
         get {
             guard let list = UserDefaults.standard.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "")?["AppleLanguages"] as? [String],
                 let first = list.first
             else { return "system" }
-            return first.hasPrefix("tr") ? "tr" : "en"
+            return languages.first { $0.0 == first }?.0 ?? languages.first { first.hasPrefix($0.0) }?.0 ?? "system"
         }
         set {
             if newValue == "system" {
@@ -128,9 +183,27 @@ enum AppSettings {
         set { set(newValue, "showHidden") }
     }
 
+    /// The files macOS keeps for itself (.DS_Store, .localized…), shown with hidden items.
+    static var showSystemFiles: Bool {
+        get { bool("showSystemFiles", false) }
+        set { set(newValue, "showSystemFiles") }
+    }
+
     static var showThumbnails: Bool {
         get { bool("showThumbnails", true) }
         set { set(newValue, "showThumbnails") }
+    }
+
+    /// A play mark on videos' pictures in the grid.
+    static var videoBadge: Bool {
+        get { bool("videoBadge", true) }
+        set { set(newValue, "videoBadge") }
+    }
+
+    /// Lines of a name under a tile in the grid, 2 to 4.
+    static var tileNameLines: Int {
+        get { TileMetrics.nameLines }
+        set { set(newValue, "tileNameLines") }
     }
 
     static var decimalSizes: Bool {
@@ -151,11 +224,12 @@ enum AppSettings {
         Palette.invalidate()
     }
 
-    /// The window and content washes for the surface value, as theme.rs `glass_washes`: 50 is
-    /// dark 0.18 / 0.22, light 0.20 / 0.35; 100 the Mica strength; 0 none; straight lines between.
-    /// Off glass the washes are the full strength the Windows app gives Mica (100).
+    /// The window and content washes for the surface value, as theme.rs `glass_washes`: dark keeps
+    /// 0.18 / 0.22 at 50 and 0.40 / 0.45 at 100; light uses a stronger veil (0.62 / 0.78 at 50,
+    /// 0.85 / 0.92 at 100) because macOS Liquid Glass is much clearer than Windows Mica and dark
+    /// text needs a bright surface behind it over dark wallpapers. Off glass, full strength (100).
     static func washes(dark: Bool) -> (window: CGFloat, content: CGFloat) {
-        let (w50, c50, w100, c100): (CGFloat, CGFloat, CGFloat, CGFloat) = dark ? (0.18, 0.22, 0.40, 0.45) : (0.20, 0.35, 0.30, 0.50)
+        let (w50, c50, w100, c100): (CGFloat, CGFloat, CGFloat, CGFloat) = dark ? (0.18, 0.22, 0.40, 0.45) : (0.62, 0.78, 0.85, 0.92)
         let v = CGFloat(isGlass ? surfaceWash : 100)
         if v <= 50 {
             let t = v / 50

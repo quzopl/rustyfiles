@@ -2,6 +2,7 @@
 //! (rounded corners, gentle fills, calm secondary text).
 
 use gpui_kit::*;
+use gpui_kit::prelude::FluentBuilder as _;
 
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -12,6 +13,8 @@ pub struct Palette {
     pub titlebar_bg: Hsla,
     pub sidebar_bg: Hsla,
     pub content_bg: Hsla,
+    pub address_bg: Hsla,
+    pub toolbar_bg: Hsla,
     /// Opaque surface for menus, dialogs and inputs that float over other content.
     pub card_bg: Hsla,
     /// A bar of our own with controls and text in it that no other layer backs (the Open / Save window's name row). Clear on every
@@ -49,14 +52,55 @@ fn hexa(c: u32, a: f32) -> Hsla {
     h
 }
 
+/// Windows' accent palette as last read (`None`: not read yet). Read again when Windows says it changed ([`follow_system_accent`]).
+static WINDOWS_ACCENT: std::sync::Mutex<Option<Option<rf_win::accent::AccentPalette>>> = std::sync::Mutex::new(None);
+
 /// The accent palette the app wears: the colour the user chose for rustyfiles (Settings > Appearance), else the user's Windows
-/// accent palette, which is read once.
+/// accent palette.
 fn system_accent() -> Option<rf_win::accent::AccentPalette> {
-    static WINDOWS: std::sync::OnceLock<Option<rf_win::accent::AccentPalette>> = std::sync::OnceLock::new();
     match rf_win::accent::override_color() {
         Some(c) => Some(rf_win::accent::from_color(c)),
-        None => *WINDOWS.get_or_init(rf_win::accent::system_palette),
+        None => *WINDOWS_ACCENT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(rf_win::accent::system_palette),
     }
+}
+
+/// Reads Windows' accent palette again; true when it is not the one the app wore.
+fn reread_system_accent() -> bool {
+    let now = rf_win::accent::system_palette();
+    let mut seen = WINDOWS_ACCENT.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = *seen != Some(now);
+    *seen = Some(now);
+    changed
+}
+
+/// Follows Windows' accent colour while the app runs: a new colour chosen in Windows' Settings shows in every window at once.
+///
+/// WHY (the user, 2026-12-10: "the app is not updated live with Windows' colour theme"). The palette was read once at start, so a new
+/// accent needed a restart; and GPUI tells the windows about `ImmersiveColorSet` only when light and dark switch, not when the colour
+/// alone changes. Windows writes the palette to `Explorer\Accent`: one registry notification (no polling) reads it again.
+pub fn follow_system_accent(cx: &mut App) {
+    use futures::StreamExt as _;
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+    let watch = rf_win::desktop::regnotify::watch_keys_with(
+        &[r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"],
+        false,
+        std::sync::Arc::new(move |_| {
+            let _ = tx.unbounded_send(());
+        }),
+    );
+    cx.spawn(async move |cx| {
+        let _watch = watch;
+        while rx.next().await.is_some() {
+            // (Windows writes several values in a row: one look after they settle)
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            while rx.try_recv().is_ok() {}
+            if reread_system_accent() {
+                log::info!("theme: Windows' accent colour changed");
+                let _ = cx.update(|cx| cx.refresh_windows());
+            }
+        }
+    })
+    .detach();
 }
 
 impl Palette {
@@ -71,6 +115,8 @@ impl Palette {
             titlebar_bg: hexa(0xEBEBEB, 0.0),
             sidebar_bg: hexa(0xFFFFFF, 0.0),
             content_bg: hexa(0xFFFFFF, 0.50),
+            address_bg: hexa(0x000000, 0.0),
+            toolbar_bg: hexa(0x000000, 0.0),
             card_bg: hex(0xF9F9F9),
             bar_bg: hexa(0xF9F9F9, 0.0),
             tile_bg: hexa(0xFFFFFF, 0.70),
@@ -100,6 +146,8 @@ impl Palette {
             titlebar_bg: hexa(0x000000, 0.0),
             sidebar_bg: hexa(0x000000, 0.0),
             content_bg: hex(0x000000),
+            address_bg: hexa(0x000000, 0.0),
+            toolbar_bg: hexa(0x000000, 0.0),
             card_bg: hex(0x0A0A0A),
             bar_bg: hexa(0x000000, 0.0),
             tile_bg: hexa(0xFFFFFF, 0.04),
@@ -129,6 +177,8 @@ impl Palette {
             // darker than Fluent's LayerFill (#3A3A3A 30%), close to Explorer's content pane
             // (~#1B1B1B over Mica): calmer, less desktop tint behind the files
             content_bg: hexa(0x141414, 0.45),
+            address_bg: hexa(0x000000, 0.0),
+            toolbar_bg: hexa(0x000000, 0.0),
             card_bg: hex(0x2C2C2C),
             bar_bg: hexa(0x2C2C2C, 0.0),
             tile_bg: hexa(0xFFFFFF, 0.0512),
@@ -151,6 +201,17 @@ impl Palette {
         }
     }
 
+    /// The shade of every other row with Settings → "Alternating row colors": a faint wash of the text color, so it shows on any
+    /// theme, light, dark or the user's own.
+    pub fn stripe(&self) -> Hsla {
+        Hsla { a: if self.dark { 0.035 } else { 0.03 }, ..self.text }
+    }
+
+    /// `hover` over a striped row: the same step darker (or lighter) than the stripe as `hover` is over a plain row.
+    pub fn stripe_hover(&self) -> Hsla {
+        Hsla { a: self.hover.a + self.stripe().a, ..self.hover }
+    }
+
     pub fn for_window(window: &Window) -> Self {
         let mut p = match crate::settings::theme_override() {
             crate::settings::ThemePref::Light => Self::light(),
@@ -161,10 +222,21 @@ impl Palette {
                 _ => Self::light(),
             },
         };
+        let explorer_look = crate::settings::windows_file_explorer_theme();
+        // with Explorer's measures, its black text (the classic File Explorer draws names in black, not 1A1A1A)
+        if explorer_look && !p.dark && crate::settings::explorer_metrics() {
+            p.text = hex(0x000000);
+        }
+        if explorer_look && !p.dark {
+            let material = light_explorer_uses_material();
+            apply_explorer_light(&mut p, window.is_window_active(), material);
+        }
         if crate::settings::solid_backdrop() {
             // "Solid" material: Windows 11's plain window color instead of Mica
             p.window_bg = if p.dark { hex(0x202020) } else { hex(0xF3F3F3) };
         }
+        // the user's theme folder: its colours over these (issues 93 and 94)
+        crate::themes::apply(&mut p);
         if crate::settings::theme_override() == crate::settings::ThemePref::Black {
             // (opaque black whatever the material: no glass, no washes)
             return p;
@@ -174,9 +246,15 @@ impl Palette {
         p.liquid = crate::glass::liquid(hwnd);
         if crate::glass::shown(hwnd) {
             // Over the glass the two washes are the veil: Mica is already a quiet, nearly opaque tone, the glass is the live screen.
-            // At the strength made for Mica they hid two thirds of it in the dark theme (the user: too black), so the default is half
+            // At the strength made for Mica they hid two thirds of it in the dark theme (too black), so the default is half
             // of that; the HyperGlass "surface wash" setting moves it either way.
             (p.window_bg.a, p.content_bg.a) = glass_washes(p.dark, crate::settings::hg_surface());
+            p.sidebar_bg.a = 0.0;
+            if explorer_look {
+                p.titlebar_bg.a = 0.0;
+                p.address_bg = Hsla { a: glass_bar_wash(crate::settings::hg_surface()), ..p.card_bg };
+                p.toolbar_bg = Hsla { a: glass_bar_wash(crate::settings::hg_surface()), ..p.card_bg };
+            }
             p.bar_bg = Hsla { a: glass_bar_wash(crate::settings::hg_surface()), ..p.card_bg };
         }
         p
@@ -185,13 +263,44 @@ impl Palette {
 
 impl Palette {
     /// The palette of a window that is MATTE whatever material the user chose: its own plain colour as the window's surface, the
-    /// one the "Solid" material has. For the Open / Save window (the user, with a picture of it over a busy desktop: "aç
-    /// penceresinde ... arkaplanı da mat"): it opens over another program's window, and a see-through material showed that program
+    /// one the "Solid" material has. For the Open / Save window: it opens over another program's window, and a see-through material showed that program
     /// and the desktop through the file list.
     pub fn matte(mut self) -> Self {
         self.window_bg = if self.dark { hex(0x202020) } else { hex(0xF3F3F3) };
         self
     }
+}
+
+/// Whether the light Windows File Explorer look lets a backdrop material (Mica, Mica Alt, Acrylic) show through.
+pub fn light_explorer_uses_material() -> bool {
+    !crate::settings::solid_backdrop()
+}
+
+/// Applies the light Windows File Explorer look palette overrides.
+///
+/// With a backdrop material (`material`), the titlebar, address bar, toolbar, sidebar, content pane and active tab keep the light
+/// palette's translucent fills so the chosen material shows continuously across the window just as in the dark theme (issue 390).
+/// Without materials, or when "Solid" is chosen, Explorer's opaque light colours stay.
+fn apply_explorer_light(p: &mut Palette, window_active: bool, material: bool) {
+    if p.dark {
+        return;
+    }
+    if material {
+        let light = Palette::light();
+        p.titlebar_bg = light.titlebar_bg;
+        p.sidebar_bg = light.sidebar_bg;
+        p.content_bg = light.content_bg;
+        p.address_bg = light.address_bg;
+        p.toolbar_bg = light.toolbar_bg;
+        p.tab_active = light.tab_active;
+        return;
+    }
+    p.titlebar_bg = if window_active { hex(0xCCDEEC) } else { hex(0xE8E8E8) };
+    p.sidebar_bg = hex(0xFFFFFF);
+    p.content_bg = hex(0xFFFFFF);
+    p.address_bg = hex(0xF0F5F9);
+    p.toolbar_bg = hex(0xFCFDFF);
+    p.tab_active = if window_active { hex(0xF0F5F9) } else { hex(0xF8F8F8) };
 }
 
 /// The material a window asks Windows for: the wanted one where Windows has materials, none where it has not (`rf_win::osver`,
@@ -203,6 +312,30 @@ pub fn window_material(wanted: WindowBackgroundAppearance) -> WindowBackgroundAp
         _ if crate::settings::materials_available() => wanted,
         _ => WindowBackgroundAppearance::Opaque,
     }
+}
+
+/// [`window_material`] for a window other than the main one (Properties, Downloads, DirectLook): an opaque one with "ClearType text"
+/// while the material is Solid, so that GPUI draws its text with ClearType. These windows paint their own ground in Solid anyway.
+pub fn cleartype_material(wanted: WindowBackgroundAppearance) -> WindowBackgroundAppearance {
+    if cleartype_solid() { WindowBackgroundAppearance::Opaque } else { window_material(wanted) }
+}
+
+/// Whether [`cleartype_material`] makes windows opaque now.
+pub fn cleartype_solid() -> bool {
+    crate::settings::solid_cleartype() && crate::settings::solid_backdrop()
+}
+
+/// Whether the Black (OLED) theme is chosen: its non-glass popups are opaque and pure black instead of Acrylic or grey.
+pub fn black_popups() -> bool {
+    crate::settings::theme_override() == crate::settings::ThemePref::Black
+}
+
+/// What an opaque popup paints behind its content: the colour Windows 11 uses for a flyout without transparency.
+pub fn cleartype_popup_fill(p: &Palette) -> Option<Hsla> {
+    if black_popups() {
+        return Some(p.window_bg);
+    }
+    cleartype_solid().then(|| if p.dark { hex(0x2C2C2C) } else { hex(0xF9F9F9) })
 }
 
 /// [`window_material`] for a MAIN window: on a Windows without materials it may still have Acrylic, the old blur behind it, when that
@@ -217,13 +350,28 @@ pub fn main_window_material(wanted: WindowBackgroundAppearance) -> WindowBackgro
 /// The material of a popup (a menu, a flyout, a drop-down list): real glass when it was opened from a window that shows glass,
 /// else Windows' Acrylic, else none (and then [`popup_fill`] is its surface).
 pub fn popup_material(liquid: bool) -> WindowBackgroundAppearance {
+    if !liquid && black_popups() {
+        return WindowBackgroundAppearance::Opaque;
+    }
     if liquid { WindowBackgroundAppearance::Transparent } else { window_material(WindowBackgroundAppearance::Blurred) }
 }
 
 /// What a popup paints behind its content on a Windows that gives it no Acrylic: the plain colour Windows 11 itself uses for a
 /// flyout without transparency. `None` where the Acrylic is the surface and the popup paints nothing.
 pub fn popup_fill(p: &Palette) -> Option<Hsla> {
-    (!crate::settings::materials_available()).then(|| if p.dark { hex(0x2C2C2C) } else { hex(0xF9F9F9) })
+    if black_popups() {
+        return Some(p.window_bg);
+    }
+    if !crate::settings::materials_available() {
+        return Some(if p.dark { hex(0x2C2C2C) } else { hex(0xF9F9F9) });
+    }
+    // Light: Windows' own light menus put a dense near-white layer over their Acrylic (luminosity ~0.85). The bare system Acrylic is
+    // thin in light, so a menu over dark windows or a dark wallpaper came out grey and darker than the app (user, 2026-12-03).
+    (!p.dark).then(|| {
+        let mut c = hex(0xF9F9F9);
+        c.a = 0.8;
+        c
+    })
 }
 
 /// The alpha of `window_bg` and `content_bg` over a window that shows glass, for the surface value (0..=100) of the HyperGlass
@@ -262,8 +410,10 @@ pub fn kind_color(cat: crate::icons::Category, dark: bool) -> Hsla {
         Document => 0x0A84FF,
         Spreadsheet => 0x30D158,
         Pdf => 0xFF453A,
-        Executable => 0x8E8E93,
-        Text => 0x8E8E93,
+        // (discussion 1218: in System32 every row was the same grey; a program and a text file get a colour of their own, and only
+        // what has no kind stays grey. Indigo is a hue no other kind uses; the slate blue of text stays calm, as text files are many)
+        Executable => 0x5E5CE6,
+        Text => 0x7D8FB3,
         Other => 0x8E8E93,
     };
     let mut h = hex(c);
@@ -276,7 +426,29 @@ pub fn kind_color(cat: crate::icons::Category, dark: bool) -> Hsla {
 /// The selection marker shared by every list (sidebar, details, columns, menus): a short
 /// rounded accent bar on the left edge of a selected row. The row must be `relative()`.
 pub fn selection_pill(p: &Palette) -> Div {
-    div().absolute().left(px(0.)).top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(p.accent)
+    selection_pill_joined(p, false, false)
+}
+
+/// The pill of a selected row whose neighbour above or below is selected too: it reaches nearly to that edge with a square end, so
+/// that a run of selected rows reads as ONE line cut between its rows, each row still counted by its own piece. The gaps should
+/// look cut, not like separate lines (they were rounded pills 4 px apart).
+pub fn selection_pill_joined(p: &Palette, above: bool, below: bool) -> Div {
+    let (top, bottom) = pill_insets(above, below);
+    let r = px(1.5);
+    div()
+        .absolute()
+        .left(px(0.))
+        .top(px(top))
+        .bottom(px(bottom))
+        .w(px(3.))
+        .when(!above, |d| d.rounded_tl(r).rounded_tr(r))
+        .when(!below, |d| d.rounded_bl(r).rounded_br(r))
+        .bg(p.accent)
+}
+
+/// How far the pill stays from the row's top and bottom: 8 px on a side with no selected neighbour, 1 px towards one (a 2 px cut).
+pub fn pill_insets(above: bool, below: bool) -> (f32, f32) {
+    (if above { 1. } else { 8. }, if below { 1. } else { 8. })
 }
 
 pub const RADIUS: Pixels = px(8.);
@@ -284,9 +456,84 @@ pub const RADIUS_SM: Pixels = px(6.);
 pub const ROW_H: Pixels = px(30.);
 pub const TITLEBAR_H: Pixels = px(40.);
 
+/// The file manager window's tab row: [`TITLEBAR_H`], or 32 with "Compact window" (the tabs are 28 high and stand at its bottom).
+pub fn titlebar_h() -> Pixels {
+    if crate::settings::compact_window() { px(32.) } else { TITLEBAR_H }
+}
+
+/// The address bar's row (`explorer`: the Windows File Explorer look, which keeps its own).
+pub fn address_row_h(explorer: bool) -> f32 {
+    if explorer {
+        60.
+    } else if crate::settings::compact_window() {
+        40.
+    } else {
+        48.
+    }
+}
+
+/// The height of the command bar's buttons: 32, or 28 in a bar of 36 (Settings › "Command bar height").
+pub fn command_button_px() -> f32 {
+    if crate::settings::command_bar_height() == 36 { 28. } else { 32. }
+}
+
+/// The command bar's row (`explorer`: as in [`address_row_h`]), unless Settings › "Command bar height" sets it. In the Explorer
+/// look its 32 px buttons have 8 px above and below (it was 58, 13 px a side, more room than the buttons need).
+pub fn command_bar_h(explorer: bool) -> f32 {
+    // Settings › "Command bar height" (issue 693)
+    if let h @ 1.. = crate::settings::command_bar_height() {
+        return f32::from(h);
+    }
+    if explorer {
+        48.
+    } else if crate::settings::compact_window() {
+        38.
+    } else {
+        44.
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{glass_bar_wash, glass_washes};
+    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes};
+
+    #[test]
+    fn light_explorer_look_keeps_bars_and_tabs_translucent_over_materials() {
+        for active in [false, true] {
+            let mut p = Palette::light();
+            apply_explorer_light(&mut p, active, true);
+            assert_eq!(p.titlebar_bg.a, 0.0, "active={active}");
+            assert_eq!(p.sidebar_bg.a, 0.0, "active={active}");
+            assert_eq!(p.address_bg.a, 0.0, "active={active}");
+            assert_eq!(p.toolbar_bg.a, 0.0, "active={active}");
+            assert!(p.content_bg.a < 1.0, "active={active}");
+            assert!(p.tab_active.a < 1.0, "active={active}");
+        }
+        // Solid / no materials: Explorer's opaque light colours stay
+        let mut solid_inactive = Palette::light();
+        apply_explorer_light(&mut solid_inactive, false, false);
+        assert_eq!(solid_inactive.titlebar_bg.a, 1.0);
+        assert_eq!(solid_inactive.address_bg.a, 1.0);
+        assert_eq!(solid_inactive.toolbar_bg.a, 1.0);
+        assert_eq!(solid_inactive.tab_active.a, 1.0);
+        assert_eq!(solid_inactive.sidebar_bg.a, 1.0);
+        assert_eq!(solid_inactive.content_bg.a, 1.0);
+
+        let mut solid_active = Palette::light();
+        apply_explorer_light(&mut solid_active, true, false);
+        assert_ne!(solid_active.titlebar_bg, solid_inactive.titlebar_bg);
+        assert_ne!(solid_active.tab_active, solid_inactive.tab_active);
+        assert_eq!(solid_active.address_bg.a, 1.0);
+    }
+
+    #[test]
+    fn a_run_of_selected_rows_has_long_pills_with_small_gaps_and_a_lone_row_its_short_one() {
+        assert_eq!(super::pill_insets(false, false), (8., 8.));
+        assert_eq!(super::pill_insets(true, true), (1., 1.));
+        // the gap between two pills in a run: one row's bottom and the next one's top
+        let gap = super::pill_insets(false, true).1 + super::pill_insets(true, false).0;
+        assert_eq!(gap, 2.);
+    }
 
     #[test]
     fn a_bar_over_glass_always_keeps_a_wash_of_its_own() {

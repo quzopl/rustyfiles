@@ -54,16 +54,73 @@ fn open_settings() {
 }
 
 /// DirectLook's own icon: when its setting is on and rustyfiles has none (rustyfiles running in
-/// the background has one, with the settings in its menu): one icon, not two.
-fn tray_wanted(cx: &App) -> bool {
-    cx.global::<LookSettings>().look_tray_icon && !cx.global::<crate::settings::Settings>().run_in_background
+/// the background has one, with the settings in its menu): one icon, not two. `app_has_icon`: rustyfiles' icon is there now (its
+/// sign, `background::tray_sign`); the setting alone left no icon at all once rustyfiles had quit with background mode on.
+fn tray_wanted(own_setting: bool, app_has_icon: bool) -> bool {
+    own_setting && !app_has_icon
+}
+
+/// The word that the icon is to be looked at again reaches the app through this (the wait below runs on a thread of its own).
+static AGAIN: std::sync::OnceLock<futures::channel::mpsc::UnboundedSender<Msg>> = std::sync::OnceLock::new();
+
+#[derive(Default)]
+struct PngSaves {
+    pending: usize,
+    quit_requested: bool,
+}
+
+impl Global for PngSaves {}
+
+impl PngSaves {
+    fn request_quit(&mut self) -> bool {
+        self.quit_requested = self.pending != 0;
+        !self.quit_requested
+    }
+
+    fn finish(&mut self) -> bool {
+        self.pending -= 1;
+        self.pending == 0 && std::mem::take(&mut self.quit_requested)
+    }
+}
+
+pub(super) fn png_save_started(cx: &mut App) {
+    cx.default_global::<PngSaves>().pending += 1;
+}
+
+pub(super) fn png_save_finished(cx: &mut App) {
+    if cx.default_global::<PngSaves>().finish() {
+        quit(cx);
+    }
+}
+
+fn quit(cx: &mut App) {
+    rf_win::tray::hide();
+    cx.quit();
 }
 
 fn sync_tray(cx: &App) {
-    if tray_wanted(cx) {
+    let sign = crate::background::tray_sign();
+    let app_has_icon = rf_win::single_instance::is_announced(&sign);
+    if tray_wanted(cx.global::<LookSettings>().look_tray_icon, app_has_icon) {
         rf_win::tray::show(tray_labels());
     } else {
         rf_win::tray::hide();
+    }
+    if app_has_icon {
+        // one thread sleeps until rustyfiles' icon is gone (it quit, crashed, or background mode was turned off), then ours is
+        // looked at again; no polling
+        static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WAITING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            std::thread::spawn(move || {
+                rf_win::single_instance::wait_until_gone(&sign);
+                // (never a tight loop, whatever the other side does)
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                WAITING.store(false, std::sync::atomic::Ordering::Release);
+                if let Some(tx) = AGAIN.get() {
+                    let _ = tx.unbounded_send(Msg::TrayAgain);
+                }
+            });
+        }
     }
 }
 
@@ -83,18 +140,33 @@ fn handle(msg: Msg, cx: &mut App) {
                 LookManager::switch(p, cx);
             }
         }
+        Msg::Compare(a, b) => {
+            // (the type filter is not asked: two files were chosen to be compared, whatever they are)
+            super::system::app_source(cx);
+            LookManager::compare(a, b, cx);
+        }
         Msg::Close => LookManager::close(cx),
         Msg::Reload => {
             cx.set_global(LookSettings::load());
             // rustyfiles' settings too: language, theme, and whether it has a tray icon
-            cx.set_global(crate::settings::Settings::load());
+            let settings = crate::settings::Settings::load();
+            let explorer_theme_changed = cx.global::<crate::settings::Settings>().windows_file_explorer_theme != settings.windows_file_explorer_theme;
+            cx.set_global(settings);
+            if explorer_theme_changed {
+                cx.refresh_windows();
+            }
             sync_tray(cx);
         }
         Msg::Quit => {
-            rf_win::tray::hide();
-            cx.quit();
+            // A standalone rustyfiles picker can send Quit as it hands back the save path.
+            if cx.default_global::<PngSaves>().request_quit() {
+                quit(cx);
+            } else {
+                log::debug!("look: waiting for pending PNG saves before quitting");
+            }
         }
         Msg::Wake => {}
+        Msg::TrayAgain => sync_tray(cx),
     }
 }
 
@@ -105,7 +177,12 @@ pub fn main() {
     crate::install_panic_log();
     rf_win::shell::suppress_critical_error_dialogs();
     rf_win::thumbs::keep_gdiplus_alive();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).target(env_logger::Target::Stderr).init();
+    // Into rustyfiles.log too, as the app's own lines (the file takes lines from several processes). WHY (issue 660): DirectLook has no
+    // console, so its warnings went to a stderr nobody reads; "no audio-related lines in the log" while its sound failed to open.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .target(env_logger::Target::Pipe(Box::new(crate::logfile::Tee::new())))
+        .format_timestamp_millis()
+        .init();
     crate::background::DIRECTLOOK_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -115,6 +192,7 @@ pub fn main() {
         rf_win::single_instance::Role::Primary(g) => g,
     };
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<Msg>();
+    let _ = AGAIN.set(tx.clone());
     {
         let tx = tx.clone();
         rf_win::single_instance::serve_app(&app_name(), move |m| {
@@ -131,6 +209,7 @@ pub fn main() {
     // (DirectLook opens on the card: the fast start is for the file manager's own window only, see `fast_start::before_app`)
     crate::fast_start::before_app(false);
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        rf_win::shell::mark_ui_thread();
         gpui_kit::init(cx);
         // rustyfiles'ın ayarları: yalnız dil, tema, tarih biçimi için okunur, asla yazılmaz
         cx.set_global(crate::settings::Settings::load());
@@ -144,9 +223,22 @@ pub fn main() {
         cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
         cx.on_window_closed(|cx, _| {
             if !LookManager::is_visible(cx) {
-                std::thread::spawn(|| {
-                    let _ = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::LookClosed.encode());
+                let stays = cx.global::<LookSettings>().stays_alone();
+                std::thread::spawn(move || {
+                    let told = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::LookClosed.encode());
+                    // rustyfiles is gone and nothing else needs DirectLook (issue 440): it leaves too
+                    if !told && !stays && let Some(tx) = AGAIN.get() {
+                        let _ = tx.unbounded_send(Msg::Quit);
+                    }
                 });
+                // with no preview open for a while, the memory the last one used goes back to Windows (issue 440: ~200 MB idle)
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(20)).await;
+                    if !cx.update(LookManager::is_visible) {
+                        rf_win::memory::trim_working_set();
+                    }
+                })
+                .detach();
             }
         })
         .detach();
@@ -182,9 +274,26 @@ pub fn main() {
 mod tests {
     use std::path::PathBuf;
 
-    use super::parse_args;
+    use super::{PngSaves, parse_args};
     use crate::look::ShowOpts;
     use crate::look::ipc::Msg;
+
+    #[test]
+    fn a_picker_quit_waits_for_every_pending_png_save() {
+        let mut saves = PngSaves { pending: 2, ..PngSaves::default() };
+        assert!(!saves.request_quit());
+        assert!(!saves.finish());
+        assert!(saves.finish());
+        assert!(saves.request_quit());
+    }
+
+    #[test]
+    fn one_icon_in_the_notification_area_and_never_none() {
+        use super::tray_wanted;
+        assert!(tray_wanted(true, false), "rustyfiles has no icon (it quit, or background mode is off): ours is there");
+        assert!(!tray_wanted(true, true), "rustyfiles' icon is there: not two");
+        assert!(!tray_wanted(false, false) && !tray_wanted(false, true), "turned off in DirectLook's settings");
+    }
 
     #[test]
     fn launch_arguments() {

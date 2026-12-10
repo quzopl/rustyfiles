@@ -6,23 +6,24 @@
 //! contains the specified rectangle" (documentation) - to the monitor less its own band. That is what [`WorkAreaKeeper`] decides and
 //! [`SystemSetter`] does.
 //!
-//! IT CHANGES A SYSTEM-WIDE SETTING, so there are three locks and each is tested:
+//! IT CHANGES A SYSTEM-WIDE SETTING, so there are two locks and each is tested:
 //!
 //! 1. [`WorkAreaKeeper::apply`] looks at the shell window AGAIN, through [`ShellState`], immediately before it would set anything, and
 //!    does nothing unless nobody owns it ([`Shell::Nobody`]). Explorer owning it, or another shell, is a no-op for every input.
 //! 2. [`SystemSetter::set`] looks again before the call to Windows and refuses unless nobody owns the shell window.
-//! 3. The caller (`rf-app` `shell/live.rs`) only builds a keeper when the environment variable `RUSTYFILES_SET_WORKAREA=1` is set: there
-//!    is no setting for it, and a host that nobody asked changes nothing.
+//!
+//! The caller (`rf-app` `shell/live.rs`) keeps one keeper per monitor and starts nothing beside Explorer; `RUSTYFILES_SET_WORKAREA=0`
+//! forbids it (until 0.9.8 it was the other way round: only with `=1`).
 //!
 //! The value is NOT written to the profile (`SPIF_UPDATEINIFILE` is not used): it lasts until the session ends or something sets it
 //! again, and Explorer resets it by itself when it comes back. When the band is given back while there is still no shell, the work
 //! area that was there before is put back ([`WorkAreaKeeper::apply`] with no thickness).
 //!
-//! THE REAL PATH WAS NOT RUN in the increment that wrote this (the test machine has Explorer; the tests only show the rule [`permitted`] that
-//! [`SystemSetter`] asks before it calls Windows, and the keeper on a fake).
+//! THE REAL PATH was run on a real PC (two monitors, no Explorer): set once per monitor, put back at the host's stop.
+//! The tests show the rule [`permitted`] that [`SystemSetter`] asks before it calls Windows, and the keeper on a fake.
 
 use super::appcmd::{Shell, shell_now};
-use crate::dock::layout::Rect;
+use crate::dock::layout::{DockEdge, Rect};
 
 /// Who owns the shell window, looked at fresh.
 pub trait ShellState {
@@ -79,7 +80,11 @@ pub struct WorkAreaKeeper {
 /// The arithmetic is shared with the work-area rule of the taskbar hide beside Explorer (`rf_shellguard::tbwork`, which sets the same
 /// rectangle for a monitor whose taskbar we hid): two owners of the work area, one rule for "the monitor less the band".
 pub fn target(monitor: Rect, thickness: i32) -> Rect {
-    let [left, top, right, bottom] = rf_shellguard::tbwork::monitor_less_band([monitor.left, monitor.top, monitor.right, monitor.bottom], thickness);
+    target_on(monitor, thickness, DockEdge::Bottom)
+}
+
+pub fn target_on(monitor: Rect, thickness: i32, edge: DockEdge) -> Rect {
+    let [left, top, right, bottom] = rf_shellguard::tbwork::monitor_less_band_on([monitor.left, monitor.top, monitor.right, monitor.bottom], thickness, edge);
     Rect { left, top, right, bottom }
 }
 
@@ -101,6 +106,10 @@ impl WorkAreaKeeper {
     /// Brings the work area in line: `thickness` Some = the monitor less the band; None = put back what was there. `work`: the work area
     /// of `monitor` now.
     pub fn apply(&mut self, state: &dyn ShellState, setter: &mut dyn WorkAreaSetter, thickness: Option<i32>, monitor: Rect, work: Rect) -> Done {
+        self.apply_on(state, setter, thickness, monitor, work, DockEdge::Bottom)
+    }
+
+    pub fn apply_on(&mut self, state: &dyn ShellState, setter: &mut dyn WorkAreaSetter, thickness: Option<i32>, monitor: Rect, work: Rect, edge: DockEdge) -> Done {
         // lock 1: the shell is looked at now, not remembered
         let shell = state.shell();
         if shell != Shell::Nobody {
@@ -112,11 +121,11 @@ impl WorkAreaKeeper {
         }
         match thickness {
             Some(t) => {
-                let want = target(monitor, t);
+                let want = target_on(monitor, t, edge);
                 if work == want {
                     // Already as wanted. When it is not from this keeper (a host that ran before set it and was restarted: the work
                     // area outlives the process), it is adopted: the band is ours, or the islands would be placed from the shrunken
-                    // area and sit ABOVE their own band (seen on the user's PC after a restart of the dock with no Explorer). What was
+                    // area and sit ABOVE their own band (seen on a real PC after a restart of the dock with no Explorer). What was
                     // there before is not known then; with no shell the whole monitor is what is given back.
                     if self.applied.is_none() {
                         self.applied = Some(want);

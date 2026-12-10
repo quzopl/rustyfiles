@@ -19,10 +19,8 @@ pub enum Location {
     Shell { parsing: String, name: String },
     /// Where the space goes under a folder or drive (the disk usage view).
     DiskUsage(PathBuf),
-    /// Files with the same contents under a folder or drive (the duplicates view).
-    Duplicates(PathBuf),
-    /// Two folder trees compared (the folder comparison view; usually the two panes of a dual-pane tab).
-    Compare { left: PathBuf, right: PathBuf },
+    /// HyperDownload's page: what is downloading and what was downloaded.
+    Downloads,
 }
 
 impl Location {
@@ -39,6 +37,8 @@ impl Location {
             "::{645ff040-5081-101b-9f08-00aa002f954e}" | "shell:recyclebinfolder" | "shell:::{645ff040-5081-101b-9f08-00aa002f954e}" => {
                 Some(Location::RecycleBin)
             }
+            // (HyperDownload's page, as a saved session names it)
+            "rustyfiles:downloads" => Some(Location::Downloads),
             _ => None,
         }
     }
@@ -74,8 +74,6 @@ impl Location {
             Location::Path(p) => Location::Path(clean_path(&p)),
             Location::Search { root, query } => Location::Search { root: clean_path(&root), query },
             Location::DiskUsage(p) => Location::DiskUsage(clean_path(&p)),
-            Location::Duplicates(p) => Location::Duplicates(clean_path(&p)),
-            Location::Compare { left, right } => Location::Compare { left: clean_path(&left), right: clean_path(&right) },
             other => other,
         }
     }
@@ -83,7 +81,8 @@ impl Location {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Location::Path(p) => Some(p),
-            Location::Search { root, .. } => Some(root),
+            // (a search with no folder, started on Home, has no folder for commands: issue 377)
+            Location::Search { root, .. } if !root.as_os_str().is_empty() => Some(root),
             _ => None,
         }
     }
@@ -100,9 +99,8 @@ impl Location {
                 _ => Some(Location::Home),
             },
             Location::Search { root, .. } => Some(Location::Path(root.clone())),
-            Location::DiskUsage(p) | Location::Duplicates(p) => Some(Location::Path(p.clone())),
-            Location::Compare { left, .. } => Some(Location::Path(left.clone())),
-            Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } => {
+            Location::DiskUsage(p) => Some(Location::Path(p.clone())),
+            Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads => {
                 Some(Location::Home)
             }
             Location::Shell { parsing, .. } => Some(shell_parent(parsing)),
@@ -116,13 +114,12 @@ impl Location {
             Location::RecycleBin => "Geri Dönüşüm Kutusu".into(),
             Location::Settings => "Ayarlar".into(),
             Location::Tag(_) => "Etiket".into(),
-            Location::Search { query, .. } => format!("Arama: {query}"),
+            Location::Search { query, .. } => crate::tr::tr("Arama: {query}").replace("{query}", query),
             Location::Library { name, .. } => name.clone(),
             Location::Shell { parsing, name } if name.is_empty() => shell_last_segment(parsing).to_string(),
             Location::Shell { name, .. } => name.clone(),
-            Location::DiskUsage(p) => format!("Disk kullanımı — {}", display_name(p)),
-            Location::Duplicates(p) => format!("Yinelenen dosyalar — {}", display_name(p)),
-            Location::Compare { left, right } => format!("Karşılaştır: {} ↔ {}", display_name(left), display_name(right)),
+            Location::DiskUsage(p) => crate::tr::tr("Disk kullanımı — {name}").replace("{name}", &display_name(p)),
+            Location::Downloads => "HyperDownload".into(),
             Location::Path(p) => display_name(p),
         }
     }
@@ -183,6 +180,20 @@ fn unc_share_root(p: &Path) -> Option<PathBuf> {
     (!server.is_empty() && !share.is_empty() && !share.contains('\\')).then(|| PathBuf::from(format!(r"\\{server}")))
 }
 
+/// A pinned folder's label: [`display_name`], except that a share root (`\\server\docker`) is called by its share's name, the
+/// way Explorer's Quick access does. `Path::file_name` has nothing for a share root, so the label used to be the whole path (discussion 1581).
+pub fn pin_name(p: &Path) -> String {
+    let share = p.to_str().and_then(|s| {
+        let rest = s.trim_end_matches('\\').strip_prefix(r"\\")?;
+        if rest.starts_with(['?', '.']) {
+            return None;
+        }
+        let (server, share) = rest.split_once('\\')?;
+        (!server.is_empty() && !share.is_empty() && !share.contains('\\')).then(|| share.to_string())
+    });
+    share.unwrap_or_else(|| display_name(p))
+}
+
 /// "C:\" → "C:", "C:\Users\x" → "x"; on Unix "/" stays "/".
 pub fn display_name(p: &Path) -> String {
     match p.file_name() {
@@ -232,6 +243,16 @@ pub fn came_from(from: &Location, to: &Location) -> Option<String> {
         return None;
     }
     Some(child.file_name()?.to_string_lossy().into_owned())
+}
+
+/// The name of the folder of `from`'s path that is right inside `to`, when `to` is a folder above `from` (any number of levels): the
+/// one to select after going up to `to` in one step, as a click on a folder of the address bar does (issue 1003). `None` when `to`
+/// is not above `from`.
+pub fn child_toward(from: &Location, to: &Location) -> Option<String> {
+    let (from, to) = (from.path()?, to.path()?);
+    let spelled = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let target = spelled(to);
+    from.ancestors().find(|a| a.parent().is_some_and(|p| spelled(p) == target)).and_then(|a| Some(a.file_name()?.to_string_lossy().into_owned()))
 }
 
 /// Browser-style back/forward history.
@@ -401,6 +422,17 @@ mod tests {
         );
         assert_eq!(display_name(Path::new("C:\\")), "C:");
     }
+
+    #[test]
+    fn a_pinned_share_root_is_called_by_its_share() {
+        // (discussion 1581: the pin read "\\DXP6800PRO-314B\docker")
+        assert_eq!(pin_name(Path::new(r"\\DXP6800PRO-314B\docker")), "docker");
+        assert_eq!(pin_name(Path::new(r"\\nas\media\")), "media");
+        // deeper folders, drives and device paths keep display_name's answer
+        assert_eq!(pin_name(Path::new(r"\\nas\media\Films")), display_name(Path::new(r"\\nas\media\Films")));
+        assert_eq!(pin_name(Path::new(r"\\?\C:\x")), display_name(Path::new(r"\\?\C:\x")));
+        assert_eq!(pin_name(Path::new(r"\\nas")), display_name(Path::new(r"\\nas")));
+    }
 }
 
 /// Tidies a path typed, pasted or passed in, the way Explorer reads it: `/` becomes a
@@ -422,7 +454,10 @@ pub fn clean_path(p: &Path) -> PathBuf {
         let mut it = body.split(B).filter(|x| !x.is_empty());
         match (it.next(), it.next()) {
             (Some(server), Some(share)) => {
-                let after_share = body.find(share).map_or(body.len(), |i| i + share.len());
+                // look for the share after the server: a share whose name is part of the server's
+                // (`\\wsl.localhost\wsl`, `\\nas\a`) would otherwise be found inside the server name
+                let after_server = body.find(server).map_or(body.len(), |i| i + server.len());
+                let after_share = body[after_server..].find(share).map_or(body.len(), |i| after_server + i + share.len());
                 (format!("{B}{B}{server}{B}{share}"), body[after_share..].to_string())
             }
             (Some(server), None) => return PathBuf::from(format!("{B}{B}{server}")),
@@ -470,6 +505,11 @@ mod clean_tests {
         assert_eq!(c("//server/share/a/b/"), "||server|share|a|b");
         assert_eq!(c("||server|share".replace('|', "\\").as_str()), "||server|share");
         assert_eq!(c("||server".replace('|', "\\").as_str()), "||server");
+        // a share named like a part of the server: a WSL distro called "wsl", a share "a" on "nas"
+        assert_eq!(c("||wsl.localhost|wsl".replace('|', "\\").as_str()), "||wsl.localhost|wsl");
+        assert_eq!(c("||wsl.localhost|wsl|home|dev".replace('|', "\\").as_str()), "||wsl.localhost|wsl|home|dev");
+        assert_eq!(c("||wsl$|wsl|home".replace('|', "\\").as_str()), "||wsl$|wsl|home");
+        assert_eq!(c("||nas|a|b".replace('|', "\\").as_str()), "||nas|a|b");
         assert_eq!(c("ftp://host/a/b"), "ftp://host/a/b");
         assert_eq!(c("shell:Downloads"), "shell:Downloads");
         assert_eq!(c("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
@@ -520,8 +560,8 @@ mod search_ms_tests {
 
     #[test]
     fn search_links_open_a_search() {
-        let l = Location::from_search_ms("search-ms:query=rapor&crumb=location:C%3A%5CUsers%5Cozero");
-        assert_eq!(l, Some(Location::Search { root: PathBuf::from(r"C:\Users\ozero"), query: "rapor".into() }));
+        let l = Location::from_search_ms("search-ms:query=rapor&crumb=location:C%3A%5CUsers%5Calex");
+        assert_eq!(l, Some(Location::Search { root: PathBuf::from(r"C:\Users\alex"), query: "rapor".into() }));
         // plain path, other parameters, a spaced query, the first location wins
         let l = Location::from_search_ms(r#""search-ms:displayname=Ara&crumb=location:D:\İş Klasörü&query=yıl+sonu%20raporu&crumb=location:E:\""#);
         assert_eq!(l, Some(Location::Search { root: PathBuf::from(r"D:\İş Klasörü"), query: "yıl sonu raporu".into() }));
@@ -536,7 +576,7 @@ mod search_ms_tests {
 
 #[cfg(test)]
 mod came_from_tests {
-    use super::came_from;
+    use super::{came_from, child_toward};
     use crate::Location;
     use std::path::PathBuf;
 
@@ -558,6 +598,21 @@ mod came_from_tests {
         assert_eq!(came_from(&at(r"C:\A\B"), &Location::Home), None);
         assert_eq!(came_from(&Location::Home, &at(r"C:\A")), None);
         assert_eq!(came_from(&at(r"C:\"), &at(r"C:\")), None, "a drive's root has no name");
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    fn a_folder_above_names_the_one_inside_it_on_the_way() {
+        assert_eq!(child_toward(&at(r"C:\A\B"), &at(r"C:\A")), Some("B".to_string()), "one level up");
+        assert_eq!(child_toward(&at(r"C:\A\B\C\D"), &at(r"C:\A")), Some("B".to_string()), "several levels up");
+        assert_eq!(child_toward(&at(r"C:\A\B\C"), &at(r"C:\")), Some("A".to_string()), "up to the drive's root");
+        assert_eq!(child_toward(&at(r"C:\A\B\"), &at(r"c:\a")), Some("B".to_string()), "however the two are spelled");
+        // not above: an ordinary visit
+        assert_eq!(child_toward(&at(r"C:\A\B"), &at(r"C:\A\B")), None, "the folder itself");
+        assert_eq!(child_toward(&at(r"C:\A"), &at(r"C:\A\B")), None, "down");
+        assert_eq!(child_toward(&at(r"C:\AB\C"), &at(r"C:\A")), None, "a name that only starts the same");
+        assert_eq!(child_toward(&at(r"D:\A\B"), &at(r"C:\A")), None, "another drive");
+        assert_eq!(child_toward(&at(r"C:\A\B"), &Location::Home), None);
     }
 }
 

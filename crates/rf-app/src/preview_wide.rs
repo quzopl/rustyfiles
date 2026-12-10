@@ -19,7 +19,8 @@ impl Preview {
         let cat = icons::category(&e);
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         // (the same decisions as the pane at the right: a Windows handler, our player, else the thumbnail or the icon)
-        let handler = !self.occluded && self.wants_handler(&path, &e, cx);
+        let real = self.real_of(&path);
+        let handler = !self.occluded && real.is_some() && self.wants_handler(&path, &e, cx);
         let playable = !handler && self.playable(&path, &e);
         let video = matches!(cat, Category::Video);
         let video_on = playable && video && !self.occluded && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
@@ -73,7 +74,7 @@ impl Preview {
                 .into_any_element()
         } else if handler {
             let me = cx.entity().downgrade();
-            let hp = path.clone();
+            let hp = real.unwrap_or_else(|| path.clone());
             div()
                 .w(px(vw))
                 .h(px(vh))
@@ -175,8 +176,9 @@ impl Preview {
                     .border_1()
                     .border_color(p.border)
                     .text_xs()
-                    .when(!md, |d| d.font_family("Cascadia Mono").text_color(p.text_secondary).child(text.clone()))
-                    .when(md, |d| d.child(gpui_kit::component::text::TextView::markdown("pv-md", text.clone())))
+                    // (right-to-left lines and Markdown blocks are drawn by `rtl_markdown`: the toolkit lays them out left to right)
+                    .when(!md, |d| d.font_family("Cascadia Mono").text_color(p.text_secondary).child(crate::look::viewers::rtl_markdown::plain_text(&text, window, cx)))
+                    .when(md, |d| d.child(gpui_kit::component::text::TextView::markdown("pv-md", text.clone()).markdown_extensions(crate::look::viewers::rtl_markdown::extensions())))
                     .into_any_element(),
             )
         } else {
@@ -203,13 +205,10 @@ impl Preview {
             .into_any_element()
     }
 
-    /// The hash action of the pane: the button, or the panel once it was pressed. Folders have none.
+    /// The hash action of the pane: a button that opens the file's hashes in Properties. Folders have none.
     fn wide_hash(&mut self, path: &Path, e: &Entry, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if e.is_dir() {
             return None;
-        }
-        if let Some(h) = self.hash.clone() {
-            return Some(div().w_full().child(h).into_any_element());
         }
         let path2 = path.to_path_buf();
         Some(
@@ -223,11 +222,7 @@ impl Preview {
                 .cursor_pointer()
                 .text_sm()
                 .child(t!("Hash hesapla (MD5, SHA…)"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let pth = path2.clone();
-                    this.hash = Some(cx.new(|cx| crate::hash_panel::HashPanel::new(pth, cx)));
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |this, _, _, cx| crate::properties_view::open_hashes(path2.clone(), this.images.clone(), cx)))
                 .into_any_element(),
         )
     }

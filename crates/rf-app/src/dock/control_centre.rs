@@ -14,15 +14,14 @@
 //!    (`rf_win::sysstatus::audio::set_default_output`, which says how); the list ends with a link to Windows' sound settings. A
 //!    right click on the island's volume symbol opens the panel with this list open ([`ask_devices`]).
 //!
-//! AND, since the user asked what the panel still lacked beside Windows' quick settings and macOS's Control Centre and then for all
-//! of it ("hepsini ekleyelim. ama isteyen orayı minimalize edebilsin de."): a line at the top that says which programs are using
+//! AND, what the panel still lacked beside Windows' quick settings and macOS's Control Centre: a line at the top that says which programs are using
 //! the microphone or the camera now (`rf_win::sysstatus::inuse`; nothing while nobody is); a row of QUICK BUTTONS under the tiles
 //! (`cc_model::Quick`: dark mode, keep awake and the power mode switch something themselves, the others open the page or panel of
 //! Windows that does); a MICROPHONE card under the sound card (level, mute, and a list of the input devices that opens out like
 //! the outputs'). EVERY PART CAN BE HIDDEN (Settings > Dock, `dock_cc_hidden`; the button with the sliders in the bottom row
 //! leads there), so the panel can be as small as one card.
 //!
-//! ONE ROW FOR THE THINGS OF ONE KIND (`cc_model::base` has the user's words): the speaker and the microphone share the sound card's
+//! ONE ROW FOR THE THINGS OF ONE KIND (see `cc_model::base`): the speaker and the microphone share the sound card's
 //! row, the displays share the brightness card's, and in each the one that was pressed has the slider while the others are a round
 //! button; they change places on the spring a detail opens with (`cc_model::Swap`). The quick buttons stand in the bottom row,
 //! beside the panel's own three, and get smaller when the user shows more of them than fit at full size.
@@ -31,8 +30,7 @@
 //! outputs open out upwards from the sound card over the tiles and the media card, a tile's list downwards over the media, sound
 //! and brightness cards. One is open at a time; the button that opened it closes it. IT GROWS: the card comes out of the edge
 //! that stays (the sound card's top, the tiles' bottom) on a spring (`cc_model::Unfold`), over the cards it covers, which fade
-//! under it, and folds back the same way (the user, of a first version that changed at once: "büyümesi animasyonlu değil?? spring
-//! animasyonlu olmalı. büyümeli yani."). With the animations setting off it is there at once.
+//! under it, and folds back the same way (a first version that changed at once did not read as growing). With the animations setting off it is there at once.
 //!
 //! 4. Brightness, only when the primary monitor answers DDC/CI.
 //! 5. A gear that opens Windows' Settings.
@@ -59,7 +57,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -74,6 +72,13 @@ use rf_win::sysstatus::inuse::{self, InUse};
 use rf_win::sysstatus::network::{self, Link};
 use rf_win::sysstatus::power::{self, BatterySnapshot};
 use rf_win::sysstatus::radio::{self, Kind as RadioKind, Power as RadioPower};
+
+/// What a tile's round button turns on and off: a radio (Wi-Fi, Bluetooth), or the PC's wired card (`rf_win::ethernet`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Switch {
+    Radio(RadioKind),
+    Wired,
+}
 use rf_win::sysstatus::toggles::{self, PowerMode};
 use rf_win::sysstatus::wifi::{self, Listing, WifiSnapshot};
 
@@ -215,6 +220,10 @@ pub struct CcView {
     /// What the last press on a radio's button asked for, and when (`cc_model::shown_power`).
     wifi_ask: Option<(bool, Instant)>,
     bt_ask: Option<(bool, Instant)>,
+    /// The PC's wired cards (`rf_win::ethernet`, read when the panel opens and after a change), and what a press on the Ethernet
+    /// tile's button asked for while Windows asks the user and `netsh` runs.
+    wired: Vec<rf_win::ethernet::Adapter>,
+    wired_ask: Option<bool>,
     /// The network the user chose to connect to, and when: its row says so until Windows has connected (or `JOIN_WAIT` is over).
     joining: Option<(String, Instant)>,
     /// The network whose password is being asked for (a row with a field under its own), the field, and whether what was typed
@@ -222,12 +231,19 @@ pub struct CcView {
     wifi_asking: Option<String>,
     wifi_input: Option<Entity<InputState>>,
     wifi_bad: bool,
+    /// The "Connect automatically" row under the field: ticked each time a password is asked for.
+    wifi_auto: bool,
     /// The Bluetooth device (its address) whose sound was asked to connect (`true`) or to let go, and when.
     bt_busy: Option<(String, bool, Instant)>,
     /// The slider being dragged right now.
     drag: Option<usize>,
     /// The volume the slider shows while the user drags it and until Windows has answered (the snapshot may lag a moment).
     vol_drag: Option<f32>,
+    /// When the volume preview chime last played, and a trailing chime waiting for cooldown to end after rapid wheel/key steps.
+    last_volume_chime: Option<Instant>,
+    _volume_chime: Option<Task<()>>,
+    /// What a wheel turned over a slider left over that is less than a notch (a touchpad's small moves add up).
+    wheel_rest: f32,
     /// The same two for the microphone: its level while dragged, and what the last click on it asked for.
     mic_drag: Option<f32>,
     mic_mute_ask: Option<(bool, Instant)>,
@@ -309,13 +325,19 @@ impl CcView {
             _unfold: None,
             wifi_ask: None,
             bt_ask: None,
+            wired: Vec::new(),
+            wired_ask: None,
             joining: None,
             wifi_asking: None,
             wifi_input: None,
             wifi_bad: false,
+            wifi_auto: true,
             bt_busy: None,
             drag: None,
             vol_drag: None,
+            last_volume_chime: None,
+            _volume_chime: None,
+            wheel_rest: 0.0,
             mic_drag: None,
             mic_mute_ask: None,
             mixer: Vec::new(),
@@ -349,7 +371,61 @@ impl CcView {
         let net = sysstate::network(cx).filter(|_| !hidden("network", cx));
         let wifi = self.wifi.as_ref().filter(|_| !hidden("wifi", cx));
         let bt = self.bluetooth.as_ref().filter(|_| !hidden("bluetooth", cx));
-        cc_model::tiles(net.as_ref(), wifi, bt, self.battery.as_ref().filter(|_| !hidden("battery", cx)))
+        let mut tiles = cc_model::tiles(net.as_ref(), wifi, bt, self.battery.as_ref().filter(|_| !hidden("battery", cx)));
+        // a PC with a wired card always has the network tile: its button turns the card on and off, also while the PC is on Wi-Fi or
+        // the card is off (when it would have no tile of its own)
+        if !self.wired.is_empty() && !hidden("network", cx) && !tiles.contains(&Tile::Network) {
+            let at = tiles.iter().position(|t| *t == Tile::Battery).unwrap_or(tiles.len());
+            tiles.insert(at, Tile::Network);
+        }
+        tiles
+    }
+
+    /// The wired card the Ethernet tile stands for: the first one that is on, else the first one.
+    fn wired_card(&self) -> Option<&rf_win::ethernet::Adapter> {
+        self.wired.iter().find(|a| a.enabled).or_else(|| self.wired.first())
+    }
+
+    /// Reads the wired cards off the interface's thread; the panel is laid out again when they changed.
+    fn read_wired(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let cards = cx.background_spawn(async { rf_win::ethernet::adapters() }).await;
+            let _ = this.update(cx, |cc, cx| {
+                if cc.wired != cards {
+                    cc.wired = cards;
+                    cc.refit(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The Ethernet tile's button: the card is turned the other way. Windows asks the user first (UAC); the tile shows what was asked
+    /// for until `netsh` is done, then what the card really is.
+    fn press_wired(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || self.closing || self.wired_ask.is_some() {
+            return;
+        }
+        let Some(card) = self.wired_card().cloned() else { return };
+        let want = !card.enabled;
+        self.wired_ask = Some(want);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let name = card.name.clone();
+            let outcome = cx.background_spawn(async move { rf_win::ethernet::set_enabled(&name, want) }).await;
+            if outcome == rf_win::ethernet::Outcome::Failed {
+                log::warn!("ethernet: turning {:?} {} failed", card.name, if want { "on" } else { "off" });
+            }
+            let cards = cx.background_spawn(async { rf_win::ethernet::adapters() }).await;
+            let _ = this.update(cx, |cc, cx| {
+                cc.wired_ask = None;
+                cc.wired = cards;
+                cc.refit(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The sides of the sound card that are there and shown: the speaker (0), the microphone (1).
@@ -387,10 +463,11 @@ impl CcView {
             sound: !self.sound_sides(cx).is_empty(),
             brightness: if hidden("brightness", cx) { 0 } else { self.brightness.iter().filter(|b| b.available).count() },
             // (the mixer's rows are the programs that play now)
-            // (and the password's row in Wi-Fi's, while one is asked for)
+            // (and the password's two rows in Wi-Fi's, while one is asked for)
             detail: self.detail_now().map(|d| {
                 let mixer = if d == Detail::Mixer { cc_model::mixer_rows(self.mixer.len()) } else { 0 };
-                let asking = usize::from(d == Detail::Wifi && self.wifi_asking.is_some());
+                // (two: the field, and "Connect automatically" under it)
+                let asking = 2 * usize::from(d == Detail::Wifi && self.wifi_asking.is_some());
                 (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking)
             }),
         }
@@ -469,6 +546,7 @@ impl CcView {
         self._unfold = None;
         self.wifi_ask = None;
         self.bt_ask = None;
+        self.read_wired(cx);
         self.joining = None;
         self.wifi_asking = None;
         self.wifi_bad = false;
@@ -476,6 +554,7 @@ impl CcView {
         self.take_devices_ask(cx);
         self.drag = None;
         self.vol_drag = None;
+        self._volume_chime = None;
         self.mute_ask = None;
         self.mic_drag = None;
         self.mic_mute_ask = None;
@@ -514,8 +593,8 @@ impl CcView {
         if self.popup.is_none() && self.shown {
             // an island growing into this panel: its glass is a shape in the window that the growth moves (grow_host.rs)
             self.popup = Some(match super::grow_host::shape_for_attach(PanelId::CONTROL_CENTRE, cx) {
-                Some((shape, radius)) => PopupGlass::start_panel_shaped(self.hwnd, dark, shape, radius),
-                None => PopupGlass::start_panel(self.hwnd, dark),
+                Some((shape, radius)) => PopupGlass::start_dock_panel_shaped(self.hwnd, dark, shape, radius),
+                None => PopupGlass::start_dock_panel(self.hwnd, dark),
             });
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
@@ -531,6 +610,7 @@ impl CcView {
         self.unfold = Unfold::folded();
         self._unfold = None;
         self.drag = None;
+        self._volume_chime = None;
         cx.notify();
     }
 
@@ -541,6 +621,7 @@ impl CcView {
         self.popup = None;
         self._watch = None;
         self.live = None;
+        self._volume_chime = None;
         self._tasks.clear();
         cx.notify();
     }
@@ -697,6 +778,7 @@ impl CcView {
                 });
                 self.wifi_asking = Some(ssid.to_string());
                 self.wifi_bad = false;
+                self.wifi_auto = true;
             }
             self.refit(cx);
         } else {
@@ -717,7 +799,7 @@ impl CcView {
             self.wifi_bad = true;
             return cx.notify();
         }
-        wifi::connect_with_password(&ssid, &password);
+        wifi::connect_with_password(&ssid, &password, self.wifi_auto);
         input.update(cx, |s, cx| s.set_value("", window, cx));
         self.wifi_asking = None;
         self.joining = Some((ssid, Instant::now()));
@@ -1044,19 +1126,52 @@ impl CcView {
         });
     }
 
-    fn drag_to(&mut self, which: usize, fraction: f32, cx: &mut Context<Self>) {
+    /// Plays Windows' Default Beep at the current output volume right away (when a pointer click or drag on the volume slider ends).
+    fn play_volume_chime(&mut self) {
+        self._volume_chime = None;
+        self.last_volume_chime = Some(Instant::now());
+        audio::play_volume_feedback();
+    }
+
+    /// Plays the volume preview for a wheel notch or key step: immediately past the cooldown, else schedules one trailing chime when
+    /// the cooldown ends so rapid scrolling or a held arrow key does not stutter and the final level is still heard.
+    fn play_volume_chime_step(&mut self, cx: &mut Context<Self>) {
+        if !volume_preview_wanted(cx) {
+            return;
+        }
+        let since = self.last_volume_chime.map(|at| at.elapsed().as_millis() as u64);
+        match cc_model::volume_chime_delay(since) {
+            None => self.play_volume_chime(),
+            Some(wait_ms) => {
+                self._volume_chime = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(wait_ms)).await;
+                    let _ = this.update(cx, |me, _| {
+                        if me.shown && !me.closing {
+                            me.play_volume_chime();
+                        }
+                    });
+                }));
+            }
+        }
+    }
+
+    fn drag_to(&mut self, which: usize, fraction: f32, cx: &mut Context<Self>) -> bool {
+        let mut volume_changed = false;
         match which {
             SL_VOLUME => {
                 let a = sysstate::audio(cx);
                 let steps = a.as_ref().map_or(0, |a| a.steps);
                 let v = audio::slider_to_volume(fraction, steps);
+                let prev = self.vol_drag.or_else(|| a.as_ref().map(|a| audio::slider_to_volume(a.volume, steps)));
+                let unmute = a.is_some_and(|a| a.muted) && v > 0.0;
                 if self.vol_drag != Some(v) {
                     self.vol_drag = Some(v);
                     audio::set_volume(fraction);
                     // like Windows' own slider: raising the volume of a muted speaker unmutes it
-                    if a.is_some_and(|a| a.muted) && v > 0.0 {
+                    if unmute {
                         audio::set_muted(false);
                     }
+                    volume_changed = prev != Some(v) || unmute;
                 }
             }
             app if app >= SL_APP => {
@@ -1087,6 +1202,28 @@ impl CcView {
             _ => {}
         }
         cx.notify();
+        volume_changed
+    }
+
+    /// The wheel turned over a slider: one part of it per notch, up raises (issue 216), as the arrow keys do.
+    fn slider_wheel(&mut self, which: usize, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let lines = match ev.delta {
+            ScrollDelta::Lines(p) => if p.y != 0.0 { p.y } else { p.x },
+            ScrollDelta::Pixels(p) => f32::from(p.y) / 16.0,
+        };
+        let notches = rf_win::appvolume::take_notches(&mut self.wheel_rest, rf_win::appvolume::notches_of_lines(lines, rf_win::appvolume::wheel_lines()));
+        cx.stop_propagation();
+        if notches == 0 {
+            return;
+        }
+        let Some((mut frac, parts)) = self.slider_state(which, cx) else { return };
+        let key = if notches > 0 { "up" } else { "down" };
+        for _ in 0..notches.unsigned_abs() {
+            frac = cc_model::slider_key(frac, key, false, parts).unwrap_or(frac);
+        }
+        if self.drag_to(which, frac, cx) && which == SL_VOLUME {
+            self.play_volume_chime_step(cx);
+        }
     }
 
     /// A slider's share now and how many parts it has, for the keyboard.
@@ -1148,8 +1285,14 @@ impl CcView {
 
     /// One tile. Its round button is the radio's switch when the tile has a radio (`radio`), else only the tile's picture; the tile
     /// itself opens its detail or a page of Windows (`act`). Two keyboard stops when there is a switch: the tile, then the button.
+    ///
+    /// `tag` is the version that belongs to the name: "Wi-Fi 7", "Bluetooth 5.4" are what these are called. It is set as part of the
+    /// name, in the same size and a lighter weight and colour, so that the name reads first and the number as its qualifier. It never
+    /// gives way: when the two do not fit, the name is the one cut short. (On 2026-11-26 it stood small in the round button's corner
+    /// first; at 8.5 px it was hard to read on the accent, and the glyph had to shrink off centre to make room.
+    /// so it was given a better place.)
     #[allow(clippy::too_many_arguments)]
-    fn tile(&self, id: &'static str, icon: L, text: cc_model::TileText, look: &Look, act: TileAct, radio: Option<RadioKind>, cx: &mut Context<Self>) -> AnyElement {
+    fn tile(&self, id: &'static str, icon: L, text: cc_model::TileText, tag: Option<String>, look: &Look, act: TileAct, radio: Option<Switch>, cx: &mut Context<Self>) -> AnyElement {
         let pressed = look.pal.pressed_fill().hsla();
         let ring = look.accent;
         let secondary = look.pal.text_secondary().hsla();
@@ -1162,7 +1305,10 @@ impl CcView {
                 self.round_button((id, 1usize), icon, 40.0, text.active, look, (Some(&stop), Some(tip))).on_click(cx.listener(move |this, _, _, cx| {
                     // (the press is the button's: the tile under it does not open)
                     cx.stop_propagation();
-                    this.press_radio(kind, cx);
+                    match kind {
+                        Switch::Radio(kind) => this.press_radio(kind, cx),
+                        Switch::Wired => this.press_wired(cx),
+                    }
                 }))
             }
             None => self.round_button((id, 1usize), icon, 40.0, text.active, look, (None, None)),
@@ -1188,7 +1334,15 @@ impl CcView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(text.title))
+                    .child(
+                        h_flex()
+                            .items_baseline()
+                            .gap(px(5.))
+                            .min_w_0()
+                            .text_sm()
+                            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(text.title))
+                            .children(tag.map(|t| div().flex_shrink_0().font_weight(FontWeight::NORMAL).text_color(secondary).child(t))),
+                    )
                     .child(div().truncate().text_xs().text_color(secondary).child(text.subtitle)),
             )
             // (a tile that opens out says so, and which way it is now)
@@ -1209,19 +1363,27 @@ impl CcView {
             items.push(match t {
                 Tile::Wifi => {
                     let w = self.wifi_now().unwrap_or_default();
-                    self.tile("cc-wifi", cc_model::wifi_icon(&w), cc_model::wifi_text(&w, net.as_ref(), words), look, act, Some(RadioKind::WiFi), cx)
+                    self.tile("cc-wifi", cc_model::wifi_icon(&w), cc_model::wifi_text(&w, net.as_ref(), words), cc_model::wifi_tag(&w), look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
                 }
-                Tile::Network => {
-                    let n = net.clone().unwrap_or_default();
-                    self.tile("cc-network", cc_model::network_icon(network::glyph(&n)), cc_model::network_text(&n, words), look, act, None, cx)
-                }
+                Tile::Network => match self.wired_card() {
+                    // a wired card: the Ethernet tile, whose button turns it on and off
+                    Some(card) => {
+                        let on = self.wired_ask.unwrap_or(card.enabled);
+                        let text = cc_model::wired_text(on, net.as_ref(), words);
+                        self.tile("cc-network", L::EthernetPort, text, None, look, act, Some(Switch::Wired), cx)
+                    }
+                    None => {
+                        let n = net.clone().unwrap_or_default();
+                        self.tile("cc-network", cc_model::network_icon(network::glyph(&n)), cc_model::network_text(&n, words), None, look, act, None, cx)
+                    }
+                },
                 Tile::Bluetooth => {
                     let b = self.bt_now().unwrap_or_default();
-                    self.tile("cc-bluetooth", cc_model::bluetooth_icon(&b), cc_model::bluetooth_text(&b, words), look, act, Some(RadioKind::Bluetooth), cx)
+                    self.tile("cc-bluetooth", cc_model::bluetooth_icon(&b), cc_model::bluetooth_text(&b, words), cc_model::bluetooth_tag(&b), look, act, Some(Switch::Radio(RadioKind::Bluetooth)), cx)
                 }
                 Tile::Battery => {
                     let b = self.battery.unwrap_or_default();
-                    self.tile("cc-battery", cc_model::battery_icon(&b), cc_model::battery_text(&b, words), look, act, None, cx)
+                    self.tile("cc-battery", cc_model::battery_icon(&b), cc_model::battery_text(&b, words), None, look, act, None, cx)
                 }
             });
         }
@@ -1365,10 +1527,26 @@ impl CcView {
             .border_color(transparent_black())
             .track_focus(&focus)
             .focus_visible(move |s| s.border_color(ring))
+            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| this.slider_wheel(which, ev, cx)))
+            // its level in per cent (issue 216)
+            .tooltip({
+                // (read as it is drawn: it follows the wheel and a drag while it is up)
+                let me = cx.entity().downgrade();
+                move |w, cx| {
+                    let me = me.clone();
+                    gpui_kit::component::tooltip::Tooltip::element(move |_, cx| {
+                        let now = me.upgrade().and_then(|e| e.read(cx).slider_state(which, cx)).map_or(frac, |(f, _)| f);
+                        format!("{} %", (now * 100.0).round() as i32)
+                    })
+                    .build(w, cx)
+                }
+            })
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
                 let Some((frac, parts)) = this.slider_state(which, cx) else { return };
                 if let Some(f) = cc_model::slider_key(frac, ev.keystroke.key.as_str(), ev.keystroke.modifiers.shift, parts) {
-                    this.drag_to(which, f, cx);
+                    if this.drag_to(which, f, cx) && which == SL_VOLUME {
+                        this.play_volume_chime_step(cx);
+                    }
                     cx.stop_propagation();
                 }
             }))
@@ -1402,7 +1580,10 @@ impl CcView {
     }
 
     fn drag_ended(&mut self, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() {
+        if let Some(which) = self.drag.take() {
+            if which == SL_VOLUME && volume_preview_wanted(cx) {
+                self.play_volume_chime();
+            }
             cx.notify();
         }
     }
@@ -1529,6 +1710,12 @@ impl CcView {
     /// it is a choice (a keyboard stop, lit under the pointer); without, a line to read.
     #[allow(clippy::too_many_arguments)]
     fn detail_row(&self, id: (&'static str, usize), icon: Option<L>, text: String, note: Option<String>, mark: Option<L>, look: &Look, click: Option<RowClick>, cx: &mut Context<Self>) -> AnyElement {
+        self.detail_row_body(id, icon, div().flex_1().min_w_0().truncate().child(text), note, mark, look, click, cx)
+    }
+
+    /// A [`Self::detail_row`] whose middle is `body` (it takes the room that is left).
+    #[allow(clippy::too_many_arguments)]
+    fn detail_row_body(&self, id: (&'static str, usize), icon: Option<L>, body: impl IntoElement, note: Option<String>, mark: Option<L>, look: &Look, click: Option<RowClick>, cx: &mut Context<Self>) -> AnyElement {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let secondary = look.pal.text_secondary().hsla();
         let ring = look.accent;
@@ -1544,7 +1731,7 @@ impl CcView {
             .border_color(transparent_black())
             .text_sm()
             .child(div().w(px(14.)).flex_shrink_0().children(icon.map(|i| Icon::new(i).size(px(14.)).text_color(look.pal.text().hsla()))))
-            .child(div().flex_1().min_w_0().truncate().child(text))
+            .child(body)
             .children(note.map(|n| div().flex_shrink_0().text_xs().text_color(secondary).child(n)))
             .children(mark.map(|m| Icon::new(m).size(px(12.)).flex_shrink_0().text_color(secondary)));
         match click {
@@ -1643,12 +1830,29 @@ impl CcView {
                     // the network whose password is asked for: the field, right under its row
                     if self.wifi_asking.as_deref() == Some(n.ssid.as_str()) {
                         rows.extend(self.wifi_password_row(look, cx));
+                        rows.push(self.wifi_auto_row(look, cx));
                     }
                 }
             }
         }
         rows.push(self.detail_link("cc-wifi-settings", t!("Wi-Fi ayarları"), "ms-settings:network-wifi", look, cx));
-        (self.detail_head("Wi-Fi".to_string(), Some((RadioKind::WiFi, w.power)), look, cx), rows)
+        (self.detail_head(cc_model::wifi_title(&w), Some((RadioKind::WiFi, w.power)), look, cx), rows)
+    }
+
+    /// "Connect automatically", under the password's field. The field gets the keyboard back after a press: the row takes it, and
+    /// Enter must still connect.
+    fn wifi_auto_row(&self, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let click: RowClick = Rc::new(|this, window, cx| {
+            this.wifi_auto = !this.wifi_auto;
+            if let Some(input) = &this.wifi_input {
+                input.update(cx, |s, cx| s.focus(window, cx));
+            }
+            cx.notify();
+        });
+        let mark = if self.wifi_auto { L::SquareCheck } else { L::Square };
+        let body = div().flex_1().min_w_0().truncate().text_xs().child(t!("Otomatik bağlan"));
+        // (measured on the user's screen: so the box stands under the left edge of the field above, and its text under the field's text)
+        v_flex().flex_shrink_0().pl(px(20.)).child(self.detail_row_body(("cc-wifi-auto", 0), Some(mark), body, None, None, look, Some(click), cx)).into_any_element()
     }
 
     /// The row with the field for a network's password, and the button that connects with it.
@@ -1677,7 +1881,7 @@ impl CcView {
                         .border_color(mark)
                         .bg(look.pal.hover_fill().hsla())
                         .text_sm()
-                        .child(Input::new(input).appearance(false)),
+                        .child(crate::text_menu::input(input).appearance(false)),
                 )
                 .child(self.round_button("cc-wifi-join", L::ArrowRight, 26.0, true, look, (Some(&stop), Some(tip))).on_click(cx.listener(|this, _, window, cx| this.submit_wifi_password(window, cx))))
                 .into_any_element(),
@@ -1707,19 +1911,33 @@ impl CcView {
                     let state = match busy {
                         Some(true) => Some(t!("Bağlanıyor…")),
                         Some(false) => Some(t!("Bağlantı kesiliyor…")),
-                        None => d.connected.then_some(t!("Bağlı")),
+                        None => d.connected.then(|| crate::i18n::t(cc_model::bt_connected_key(d.voice, d.music))),
                     };
-                    let note: Vec<String> = d.battery.map(|level| (words.pct)(level)).into_iter().chain(state.map(str::to_string)).collect();
+                    // what it says goes under its name; the battery stands alone at the right, for a connected device only (Windows keeps
+                    // the last level of one that is gone, on a node that stays)
+                    let battery = d.battery.filter(|_| d.connected).map(|level| (words.pct)(level));
                     let click: Option<RowClick> = d.address.clone().filter(|_| d.audio).map(|address| {
                         let connected = d.connected;
                         Rc::new(move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.choose_bt(&address, connected, cx)) as RowClick
                     });
-                    rows.push(self.detail_row(("cc-bt-device", i), Some(icon), d.name.clone(), (!note.is_empty()).then(|| note.join(" · ")), None, look, click, cx));
+                    let row = match state {
+                        Some(state) => {
+                            // (two lines in the height of one row, so that the card's height stays what `cc_model` counts)
+                            let body = v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().line_height(px(15.)).truncate().child(d.name.clone()))
+                                .child(div().text_size(px(11.)).line_height(px(13.)).text_color(look.pal.text_secondary().hsla()).truncate().child(state));
+                            self.detail_row_body(("cc-bt-device", i), Some(icon), body, battery, None, look, click, cx)
+                        }
+                        None => self.detail_row(("cc-bt-device", i), Some(icon), d.name.clone(), battery, None, look, click, cx),
+                    };
+                    rows.push(row);
                 }
             }
         }
         rows.push(self.detail_link("cc-bt-settings", t!("Bluetooth ayarları"), "ms-settings:bluetooth", look, cx));
-        (self.detail_head("Bluetooth".to_string(), Some((RadioKind::Bluetooth, b.power)), look, cx), rows)
+        (self.detail_head(cc_model::bluetooth_title(&b), Some((RadioKind::Bluetooth, b.power)), look, cx), rows)
     }
 
     /// The connection that is not Wi-Fi (the cable): its state and the machine's address on it, Windows' network page.
@@ -1920,7 +2138,7 @@ impl Render for CcView {
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is
         // seen (the glass's shape, the content's opacity) and the panel's own 120 ms easing stays out of it (`grow_host.rs`).
         let grown = super::grow_host::view_frame(PanelId::CONTROL_CENTRE, cx);
-        let fill = glass_watch::panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
+        let fill = glass_watch::dock_panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
             (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
@@ -1972,4 +2190,9 @@ impl Render for CcView {
             })
             .into_any_element()
     }
+}
+
+/// Settings › Dock › "Play a sound when the volume changes" (off: Windows 11's own slider is silent; PR 1435).
+fn volume_preview_wanted(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_volume_preview_sound)
 }

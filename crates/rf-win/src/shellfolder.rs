@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_Size};
+use windows::Win32::Storage::EnhancedStorage::{PKEY_DateCreated, PKEY_DateModified, PKEY_Size};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_STREAM};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -22,10 +22,11 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{Interface, PCWSTR};
 
 use crate::shell::ensure_com;
-use crate::wide::wide;
 
 /// "This PC": its non-file-system children are the devices (phones, cameras).
 pub const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+/// Windows' Network folder: the computers and devices found on the local network (issue 468).
+pub const NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
 
 /// One child of a shell folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub struct ShellChild {
     pub size: Option<u64>,
     /// Unix time in milliseconds.
     pub modified_ms: Option<i64>,
+    pub created_ms: Option<i64>,
 }
 
 /// A resolved shell folder.
@@ -76,7 +78,7 @@ fn filetime_ms(ft: FILETIME) -> i64 {
 /// is incorrect (0x80070057)". The storage's name is the one the shell handed out for it (`SIGDN_DESKTOPABSOLUTEPARSING`), but the
 /// portable-device folder does not parse it back. Its parent (the phone) parses, and the storage is among the parent's children
 /// under that very name, so it is found there. (Not seen here: no phone on this PC. The walk is the reading of the report.)
-fn bind(parsing: &str) -> anyhow::Result<IShellItem> {
+pub(crate) fn bind(parsing: &str) -> anyhow::Result<IShellItem> {
     ensure_com();
     let target = parsing.trim();
     match by_name(target) {
@@ -86,7 +88,7 @@ fn bind(parsing: &str) -> anyhow::Result<IShellItem> {
 }
 
 fn by_name(parsing: &str) -> windows::core::Result<IShellItem> {
-    let w = wide(parsing);
+    let w = crate::wide::shell_name(parsing);
     unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }
 }
 
@@ -151,19 +153,22 @@ fn child_of(item: &IShellItem) -> Option<ShellChild> {
     let a = attrs(item, SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_STREAM);
     let is_folder = a.contains(SFGAO_FOLDER) && !a.contains(SFGAO_STREAM);
     let fs_path = a.contains(SFGAO_FILESYSTEM).then(|| display(item, SIGDN_FILESYSPATH)).flatten().map(PathBuf::from);
-    let (mut size, mut modified_ms) = (None, None);
+    let (mut size, mut modified_ms, mut created_ms) = (None, None, None);
     if let Ok(i2) = item.cast::<IShellItem2>() {
         if !is_folder {
             size = unsafe { i2.GetUInt64(&PKEY_Size).ok() };
         }
         modified_ms = unsafe { i2.GetFileTime(&PKEY_DateModified).ok() }.map(filetime_ms).filter(|&m| m > 0);
+        // devices and shell folders that report a creation time fill Date created for sorting and grouping (issue 1084)
+        created_ms = unsafe { i2.GetFileTime(&PKEY_DateCreated).ok() }.map(filetime_ms).filter(|&m| m > 0);
     }
-    Some(ShellChild { name, parsing, is_folder, fs_path, size, modified_ms })
+    Some(ShellChild { name, parsing, is_folder, fs_path, size, modified_ms, created_ms })
 }
 
-fn enumerate(item: &IShellItem, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> {
+fn enumerate(item: &IShellItem, per_batch: usize, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> {
     let en: IEnumShellItems = unsafe { item.BindToHandler(None, &BHID_EnumItems)? };
     let mut total = 0;
+    let per_batch = per_batch.clamp(1, 32);
     loop {
         if cancel() {
             break;
@@ -171,7 +176,7 @@ fn enumerate(item: &IShellItem, cancel: &dyn Fn() -> bool, on_batch: &mut dyn Fn
         let mut buf: [Option<IShellItem>; 32] = Default::default();
         let mut got = 0u32;
         // S_FALSE with fewer items than asked = the end
-        let _ = unsafe { en.Next(&mut buf, Some(&mut got)) };
+        let _ = unsafe { en.Next(&mut buf[..per_batch], Some(&mut got)) };
         if got == 0 {
             break;
         }
@@ -180,7 +185,7 @@ fn enumerate(item: &IShellItem, cancel: &dyn Fn() -> bool, on_batch: &mut dyn Fn
         if !batch.is_empty() {
             on_batch(batch);
         }
-        if got < 32 {
+        if (got as usize) < per_batch {
             break;
         }
     }
@@ -193,7 +198,33 @@ fn enumerate(item: &IShellItem, cancel: &dyn Fn() -> bool, on_batch: &mut dyn Fn
 pub fn list(parsing: &str, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> {
     // (which of the two steps failed goes to the log: a report's screenshot shows only the shell's message, issue 49)
     let item = bind(parsing).inspect_err(|e| log::warn!("shell folder: could not open {parsing}: {e:#}"))?;
-    enumerate(&item, cancel, on_batch).inspect_err(|e| log::warn!("shell folder: could not list {parsing}: {e:#}"))
+    // Windows' Network folder finds computers one by one, seconds apart: each is handed on as it comes, not 32 at a time (issue 468:
+    // "In Windows Explorer, computers appear progressively as they are discovered")
+    let per_batch = if parsing.eq_ignore_ascii_case(NETWORK) { 1 } else { 32 };
+    enumerate(&item, per_batch, cancel, on_batch).inspect_err(|e| log::warn!("shell folder: could not list {parsing}: {e:#}"))
+}
+
+/// The children of a folder as one line each (`folder flag \t parsing name \t name`), to keep the last list of a slow folder between
+/// runs (the Network folder, issue 468). Sizes and dates are left out.
+pub fn to_lines(children: &[ShellChild]) -> String {
+    children
+        .iter()
+        .filter(|c| !c.parsing.contains(['\t', '\n']) && !c.name.contains(['\t', '\n']))
+        .map(|c| format!("{}\t{}\t{}\n", u8::from(c.is_folder), c.parsing, c.name))
+        .collect()
+}
+
+/// [`to_lines`] read back; lines that don't parse are skipped.
+pub fn from_lines(text: &str) -> Vec<ShellChild> {
+    text.lines()
+        .filter_map(|l| {
+            let mut parts = l.splitn(3, '\t');
+            let folder = parts.next()? == "1";
+            let parsing = parts.next().filter(|p| !p.is_empty())?.to_string();
+            let name = parts.next()?.to_string();
+            Some(ShellChild { name, parsing, is_folder: folder, fs_path: None, size: None, modified_ms: None, created_ms: None })
+        })
+        .collect()
 }
 
 /// The shell's name for a folder (what an address bar would show).
@@ -259,7 +290,7 @@ pub fn browsable(s: &str) -> Option<Place> {
 pub fn devices() -> Vec<ShellChild> {
     let mut out = Vec::new();
     let Ok(pc) = bind(THIS_PC) else { return out };
-    let _ = enumerate(&pc, &|| false, &mut |b| out.extend(b.into_iter().filter(|c| c.fs_path.is_none() && c.is_folder)));
+    let _ = enumerate(&pc, 32, &|| false, &mut |b| out.extend(b.into_iter().filter(|c| c.fs_path.is_none() && c.is_folder)));
     out.retain(|c| !is_applet(&c.parsing));
     out
 }
@@ -276,13 +307,33 @@ pub fn copy_out(sources: &[String], dest: &Path) -> anyhow::Result<bool> {
     }
 }
 
+/// Whether `s` is a name in the shell's namespace (`::{CLSID}\...`: a phone, This PC's devices) rather than a path on a disk.
+pub(crate) fn is_namespace_name(s: &str) -> bool {
+    s.trim_start().starts_with("::")
+}
+
+/// The absolute id list of the shell item `parsing` names: by the name, and for a name in the shell's namespace that the shell does
+/// not take back, through [`bind`]'s walk (issue 221: a phone's photos could not be copied or given their menu, "The parameter is
+/// incorrect (0x80070057)": the copy and the menu asked the shell by the name only, which issue 49 found the portable-device folder
+/// refuses). The caller frees it with `CoTaskMemFree`.
+pub(crate) fn id_list(parsing: &str) -> anyhow::Result<*mut ITEMIDLIST> {
+    ensure_com();
+    let w = crate::wide::shell_name(parsing.trim());
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    match unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None) } {
+        Ok(()) => Ok(pidl),
+        Err(e) if is_namespace_name(parsing) => {
+            let item = bind(parsing).map_err(|_| anyhow::Error::from(e))?;
+            Ok(unsafe { windows::Win32::UI::Shell::SHGetIDListFromObject(&item)? })
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Opens an item with the shell's default verb (what a double-click in Explorer does).
 pub fn open(parsing: &str) -> anyhow::Result<()> {
-    ensure_com();
-    let w = wide(parsing.trim());
-    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    let pidl = id_list(parsing)?;
     unsafe {
-        SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None)?;
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
@@ -309,7 +360,31 @@ mod tests {
     use super::*;
 
     const LIBRARIES: &str = "::{031E4825-7B94-4DC3-B131-E946B44C8DD5}";
-    const NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
+
+    #[test]
+    fn a_kept_list_reads_back() {
+        let kids = vec![
+            ShellChild { name: "NAS".into(), parsing: r"\\NAS".into(), is_folder: true, fs_path: None, size: None, modified_ms: None, created_ms: None },
+            ShellChild { name: "Printer".into(), parsing: "::{X}\\uuid:1".into(), is_folder: false, fs_path: None, size: None, modified_ms: None, created_ms: None },
+        ];
+        assert_eq!(from_lines(&to_lines(&kids)), kids);
+        assert!(from_lines("garbage\n\t\t\n").is_empty());
+    }
+
+    #[test]
+    fn shell_items_read_creation_and_modification_times() {
+        assert!(filetime_ms(FILETIME::default()) <= 0, "an unset FILETIME filters out to None");
+        let dir = std::env::temp_dir().join(format!("rf-shellfolder-dates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("photo.jpg"), b"jpeg").unwrap();
+        let mut got = Vec::new();
+        list(&dir.to_string_lossy(), &|| false, &mut |b| got.extend(b)).expect("temp dir enumerates");
+        let _ = std::fs::remove_dir_all(&dir);
+        let item = got.iter().find(|c| c.name.starts_with("photo")).unwrap_or_else(|| panic!("photo.jpg in {got:?}"));
+        assert!(item.modified_ms.is_some_and(|m| m > 0), "{item:?}");
+        assert!(item.created_ms.is_some_and(|c| c > 0), "{item:?}");
+    }
 
     #[test]
     fn libraries_list_and_parsing_names_round_trip() {
@@ -374,6 +449,9 @@ mod tests {
     /// phone's. Lists it, copies an item out with the shell's engine, opens nothing.
     #[test]
     fn items_without_a_path_copy_out() {
+        if crate::engine_guard::not_run_without_shell("items_without_a_path_copy_out") {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("rf-shellfolder-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();

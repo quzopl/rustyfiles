@@ -19,7 +19,7 @@ use crate::wide::{from_wide, wide};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
-    /// What Windows shows in the list: "SYSTEM", "Administrators (PC\\Administrators)", "Ozer (PC\\ozero)", "Authenticated Users"; an unresolvable SID shows as the SID string.
+    /// What Windows shows in the list: "SYSTEM", "Administrators (PC\\Administrators)", "Alex (PC\\alex)", "Authenticated Users"; an unresolvable SID shows as the SID string.
     pub name: String,
     /// The SID as a string ("S-1-5-18").
     pub sid: String,
@@ -69,7 +69,7 @@ unsafe fn wcslen(p: *const u16) -> usize {
 
 /// The way Explorer's list spells a principal. Well-known names stand alone ("SYSTEM", "Everyone");
 /// groups and accounts of this PC or a domain get their domain in brackets, and a local user's
-/// full name (when it has one) comes first: "Ozer (PC\ozero)".
+/// full name (when it has one) comes first: "Alex (PC\alex)".
 unsafe fn display_name(sid: PSID, sid_text: &str) -> String {
     let mut name = vec![0u16; 256];
     let mut domain = vec![0u16; 256];
@@ -113,6 +113,22 @@ unsafe fn local_full_name(user: &str) -> Option<String> {
         let _ = NetApiBufferFree(Some(buf.cast()));
         let full = full.trim().to_string();
         (!full.is_empty()).then_some(full)
+    }
+}
+
+/// The owner of a file or folder, as a SID string (`S-1-5-...`).
+pub fn owner_sid(path: &Path) -> Option<String> {
+    let name = wide(path);
+    let mut owner = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        let r: WIN32_ERROR = GetNamedSecurityInfoW(PCWSTR(name.as_ptr()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, &mut sd);
+        if r.0 != 0 {
+            return None;
+        }
+        let out = if owner.0.is_null() { None } else { sid_string(owner) };
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        out
     }
 }
 

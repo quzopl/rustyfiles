@@ -7,14 +7,14 @@ use std::ffi::c_void;
 
 use super::{LookParams, MAX_LENSES, Shadow, luma};
 
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_IEEE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
     D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 use windows::core::{Interface, PCSTR};
 
@@ -162,7 +162,7 @@ impl Look {
     /// The shape, frost and saturation are the "Regular" preset of the model. The grade and the tint are not: the preset lowers the
     /// contrast to 0.81 (black becomes 24 of 255, white 229) and lays a 36 % dark or 50 % white tint over it, which is right for a
     /// small panel but laid a grey-black veil over a whole window (dark theme: 26 over a black desktop, 158 over a white page, and
-    /// the app's own translucent surfaces come on top of that). The user asked for less of that veil, so the dark glass is close to
+    /// the app's own translucent surfaces come on top of that). The veil was cut back, so the dark glass is close to
     /// clear: the contrast is kept, what is behind is dimmed to 80 % and tinted by 10 % only (2 over black, 186 over white, colours
     /// stay colours). The light glass keeps the brightness and tints more towards white (70 %: 182 over a black desktop, was 138).
     ///
@@ -179,7 +179,7 @@ impl Look {
         };
         Look {
             // The preset's rim (thickness 1.188, at most 30.6 px wide, 35 % of the frost at the edge) bent the backdrop too little to be
-            // noticed on a window (the user: more bending at the edges). Wider, thicker and with less frost on it: the edge now reads the
+            // noticed on a window (more bending at the edges was wanted). Wider, thicker and with less frost on it: the edge now reads the
             // backdrop from up to about 77 px further in (was 39) and shows it almost sharp.
             depth: piece(p.refraction, d.refraction, 0.0, 1.6, 2.4),
             bezel: 0.421,
@@ -231,6 +231,13 @@ pub(super) struct Cb {
     /// Per lens i: [i] centre + half size, [MAX_LENSES + i] the clip rectangle as x0 y0 x1 y1, [2 * MAX_LENSES + i] radius + opacity.
     /// Device px.
     pub lens: [[f32; 4]; 3 * MAX_LENSES],
+    /// Per-edge rim intensity [left, top, right, bottom] in 0..1.
+    pub rim_edge: [f32; 4],
+    /// Optional window-local clip rect [x0, y0, x1, y1] device px; x < 0 disables.
+    pub clip: [f32; 4],
+    /// Overall shader effect controls: x: opacity (default 1.0), y: acrylic intensity (default 0.0),
+    /// z: blur-bar underlay blend in 0..1 (default 0.0), w: blur-bar underlay tone (1.0 = dark, 0.0 = light).
+    pub effect: [f32; 4],
 }
 
 /// One lens as the shader draws it. Device px relative to the glass.
@@ -347,6 +354,9 @@ fn make_cb(g: &Geometry, look: &Look, src: (u32, u32), region: &Region, check: b
         ext: [check as u8 as f32, 0.0, pad as f32, 0.0],
         sub: [sub[0], sub[1], 0.0, 0.0],
         opt: [(!(g.cut_corners || g.shape.is_some())) as u8 as f32, look.rim_frost, 0.0, 0.0],
+        rim_edge: [1.0; 4],
+        clip: [-1.0; 4],
+        effect: [1.0, 0.0, 0.0, 0.0],
         // the lenses go in with `Prepared::set_lenses`; none until then
         ..Cb::default()
     }
@@ -434,6 +444,9 @@ pub(super) struct Renderer {
     cb: ID3D11Buffer,
     smp: ID3D11SamplerState,
     smp_ani: ID3D11SamplerState,
+    /// The rasterizer with the scissor test on: the copy out of ANOTHER monitor's picture writes only the part of the region that lies on
+    /// that monitor (`prep_with`).
+    scissor: ID3D11RasterizerState,
 }
 
 /// The shaders compiled at build time (`build.rs`, with the flags `compile` uses). An empty one means the build could not make it.
@@ -527,8 +540,21 @@ impl Renderer {
         };
         g.dev.CreateSamplerState(&sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, 1), Some(&mut smp)).map_err(|e| format!("CreateSamplerState: {e}"))?;
         g.dev.CreateSamplerState(&sampler(D3D11_FILTER_ANISOTROPIC, 16), Some(&mut smp_ani)).map_err(|e| format!("CreateSamplerState: {e}"))?;
-        match (cbuf, smp, smp_ani) {
-            (Some(cb), Some(smp), Some(smp_ani)) => Ok(Renderer { g, vs, ps_crop, ps_down, ps_glass, cb, smp, smp_ani }),
+        let mut scissor = None;
+        g.dev
+            .CreateRasterizerState(
+                &D3D11_RASTERIZER_DESC {
+                    FillMode: D3D11_FILL_SOLID,
+                    CullMode: D3D11_CULL_NONE,
+                    DepthClipEnable: true.into(),
+                    ScissorEnable: true.into(),
+                    ..Default::default()
+                },
+                Some(&mut scissor),
+            )
+            .map_err(|e| format!("CreateRasterizerState: {e}"))?;
+        match (cbuf, smp, smp_ani, scissor) {
+            (Some(cb), Some(smp), Some(smp_ani), Some(scissor)) => Ok(Renderer { g, vs, ps_crop, ps_down, ps_glass, cb, smp, smp_ani, scissor }),
             _ => Err("D3D11 returned no object".into()),
         }
     }
@@ -559,7 +585,7 @@ impl Renderer {
 // Textures
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-unsafe fn tex2d(g: &Gpu, w: u32, h: u32, mips: u32, fmt: DXGI_FORMAT, bind: u32) -> R<ID3D11Texture2D> {
+pub(super) unsafe fn tex2d(g: &Gpu, w: u32, h: u32, mips: u32, fmt: DXGI_FORMAT, bind: u32) -> R<ID3D11Texture2D> {
     let mut t = None;
     g.dev.CreateTexture2D(
         &D3D11_TEXTURE2D_DESC {
@@ -580,7 +606,7 @@ unsafe fn tex2d(g: &Gpu, w: u32, h: u32, mips: u32, fmt: DXGI_FORMAT, bind: u32)
     t.ok_or_else(fail)
 }
 
-unsafe fn rtv_mip(g: &Gpu, t: &ID3D11Texture2D, fmt: DXGI_FORMAT, mip: u32) -> R<ID3D11RenderTargetView> {
+pub(super) unsafe fn rtv_mip(g: &Gpu, t: &ID3D11Texture2D, fmt: DXGI_FORMAT, mip: u32) -> R<ID3D11RenderTargetView> {
     let mut v = None;
     g.dev.CreateRenderTargetView(
         t,
@@ -614,12 +640,41 @@ unsafe fn srv_mip(g: &Gpu, t: &ID3D11Texture2D, fmt: DXGI_FORMAT, mip: u32, coun
     v.ok_or_else(fail)
 }
 
+/// Display orientation of a duplicated desktop texture (`DXGI_MODE_ROTATION`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Rotation {
+    #[default]
+    Identity,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl Rotation {
+    pub(super) fn code(self) -> f32 {
+        match self {
+            Rotation::Identity => 0.0,
+            Rotation::Deg90 => 1.0,
+            Rotation::Deg180 => 2.0,
+            Rotation::Deg270 => 3.0,
+        }
+    }
+
+    pub(super) fn swaps_axes(self) -> bool {
+        matches!(self, Rotation::Deg90 | Rotation::Deg270)
+    }
+}
+
 /// A BGRA8 texture the glass reads (the mirror of a monitor, or a picture the caller gave). `data` is tightly packed BGRA.
 pub(super) struct Source {
     pub tex: ID3D11Texture2D,
     pub srv: ID3D11ShaderResourceView,
     pub w: u32,
     pub h: u32,
+    /// An HDR desktop's picture (half floats, linear scRGB): the SDR white level over 80 nits, which the crop pass divides by before
+    /// it encodes sRGB. `None`: an 8 bit sRGB picture.
+    pub hdr: Option<f32>,
+    pub rotation: Rotation,
 }
 
 impl Source {
@@ -629,8 +684,35 @@ impl Source {
             g.ctx.UpdateSubresource(&tex, 0, None, d.as_ptr() as *const c_void, w * 4, 0);
         }
         let srv = srv_mip(g, &tex, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 1)?;
-        Ok(Source { tex, srv, w, h })
+        Ok(Source { tex, srv, w, h, hdr: None, rotation: Rotation::Identity })
     }
+
+    /// A mirror for an HDR desktop: the duplicated frames are copied in as they come (FP16), and the crop pass tone maps them.
+    pub(super) unsafe fn new_hdr(g: &Gpu, w: u32, h: u32, sdr_white: f32) -> R<Source> {
+        let tex = tex2d(g, w, h, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
+        let srv = srv_mip(g, &tex, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 1)?;
+        Ok(Source { tex, srv, w, h, hdr: Some(sdr_white), rotation: Rotation::Identity })
+    }
+
+    /// Upright desktop dimensions in pixels (swapped when rotated 90 or 270 degrees).
+    pub(super) fn desktop_size(&self) -> (u32, u32) {
+        if self.rotation.swaps_axes() { (self.h, self.w) } else { (self.w, self.h) }
+    }
+}
+
+/// The crop pass's words for a source: `opt[2..4]` for HDR tone mapping, `pass[0]` for source rotation.
+fn mark_source(cb: &mut Cb, src: &Source) {
+    match src.hdr {
+        Some(white) => {
+            cb.opt[2] = 1.0;
+            cb.opt[3] = white;
+        }
+        None => {
+            cb.opt[2] = 0.0;
+            cb.opt[3] = 1.0;
+        }
+    }
+    cb.pass[0] = src.rotation.code();
 }
 
 /// The backdrop of one glass: the part of the source around the glass (its rectangle plus the padding), copied out and followed by
@@ -787,18 +869,61 @@ impl Prepared {
             cb.lens[2 * MAX_LENSES + i] = [d.radius, d.opacity, 0.0, 0.0];
         }
     }
+
+    /// Puts per-edge rim intensity, clip rect, opacity, acrylic, and blur-bar underlay controls into the constant buffer of the glass pass.
+    pub(super) fn set_effects(&mut self, effects: super::GlassEffects, _scale: f32) {
+        self.cb.rim_edge = effects.rim_edges;
+        self.cb.clip = effects.clip_rect.unwrap_or([-1.0; 4]);
+        self.cb.effect = [effects.opacity, effects.acrylic, effects.blur_under, effects.blur_under_dark];
+    }
 }
 
 /// A draw for a backdrop that is still the one `prep` last put into the region (only the lenses moved): the constant buffer, without
 /// the copy and the pyramid passes.
 pub(super) fn reuse(region: &Region, src: &Source, geo: &Geometry, look: &Look) -> Prepared {
-    Prepared { cb: make_cb(geo, look, (src.w, src.h), region, false) }
+    Prepared { cb: make_cb(geo, look, src.desktop_size(), region, false) }
 }
 
 /// Passes 1 and 2: copy the glass rectangle plus padding out of the source, then build the blur pyramid.
 pub(super) unsafe fn prep(r: &Renderer, region: &Region, src: &Source, geo: &Geometry, look: &Look, check: bool) -> Prepared {
-    let mut cb = make_cb(geo, look, (src.w, src.h), region, check);
+    prep_with(r, region, src, &[], geo, look, check)
+}
+
+/// Where the region takes its pixels from ANOTHER monitor's picture: the crop origin in that picture (`uReg.xy`) and the part of the
+/// region (x0, y0, x1, y1, region px) that lies on that monitor. `origin` is the window in its own monitor's px, `pad` the region's
+/// padding, `delta` the other monitor's top left minus this one's (desktop px, the same unit on every monitor), `src` the other
+/// picture's size. `None` when the region does not reach that monitor.
+pub(super) fn other_monitor_crop(origin: (i32, i32), pad: u32, region: (u32, u32), delta: (i32, i32), src: (u32, u32)) -> Option<([f32; 2], [u32; 4])> {
+    // region px (0, 0) is this monitor's px (origin - pad); in the other monitor's px that is (origin - pad - delta)
+    let (ox, oy) = (origin.0 - pad as i32 - delta.0, origin.1 - pad as i32 - delta.1);
+    let x0 = (-ox).clamp(0, region.0 as i32);
+    let y0 = (-oy).clamp(0, region.1 as i32);
+    let x1 = (src.0 as i32 - ox).clamp(0, region.0 as i32);
+    let y1 = (src.1 as i32 - oy).clamp(0, region.1 as i32);
+    (x1 > x0 && y1 > y0).then_some(([ox as f32, oy as f32], [x0 as u32, y0 as u32, x1 as u32, y1 as u32]))
+}
+
+/// [`prep`], with the part of the region that lies on other monitors copied out of THEIR pictures (issue 383: a window across two
+/// monitors had glass on one half only, and the backdrop jumped to the other monitor's when the window's middle crossed over). `extra`
+/// are those pictures with their top left minus this monitor's, desktop px.
+pub(super) unsafe fn prep_with(r: &Renderer, region: &Region, src: &Source, extra: &[(&Source, (i32, i32))], geo: &Geometry, look: &Look, check: bool) -> Prepared {
+    let mut cb = make_cb(geo, look, src.desktop_size(), region, check);
+    mark_source(&mut cb, src);
     r.pass(&r.ps_crop, &region.rtv[0], region.w, region.h, &src.srv, &cb);
+    if !extra.is_empty() {
+        let c = &r.g.ctx;
+        for (other, delta) in extra {
+            let (ow, oh) = other.desktop_size();
+            let Some((reg, [x0, y0, x1, y1])) = other_monitor_crop(geo.origin, region.pad, (region.w, region.h), *delta, (ow, oh)) else { continue };
+            let mut ocb = cb;
+            ocb.reg = [reg[0], reg[1], ow as f32, oh as f32];
+            mark_source(&mut ocb, other);
+            c.RSSetState(&r.scissor);
+            c.RSSetScissorRects(Some(&[RECT { left: x0 as i32, top: y0 as i32, right: x1 as i32, bottom: y1 as i32 }]));
+            r.pass(&r.ps_crop, &region.rtv[0], region.w, region.h, &other.srv, &ocb);
+        }
+        c.RSSetState(None);
+    }
     for m in 1..region.levels as usize {
         let (sw, sh) = ((region.w >> (m - 1)).max(1), (region.h >> (m - 1)).max(1));
         let (dw, dh) = ((region.w >> m).max(1), (region.h >> m).max(1));
@@ -819,7 +944,7 @@ pub(super) unsafe fn glass_pass(r: &Renderer, region: &Region, p: &Prepared, geo
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 /// Copy a whole texture into a staging texture and return the bytes, `bpp` bytes per pixel, tightly packed.
-unsafe fn readback(g: &Gpu, tex: &ID3D11Texture2D, w: u32, h: u32, bpp: u32) -> R<Vec<u8>> {
+pub(super) unsafe fn readback(g: &Gpu, tex: &ID3D11Texture2D, w: u32, h: u32, bpp: u32) -> R<Vec<u8>> {
     let mut d = D3D11_TEXTURE2D_DESC::default();
     tex.GetDesc(&mut d);
     d.Usage = D3D11_USAGE_STAGING;

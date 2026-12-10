@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import AVKit
 import ImageIO
 import Quartz
 
@@ -25,6 +26,10 @@ final class PreviewPane: FlippedView {
     private var shown: URL?
     private var properties: [(String, String)] = []
     private var generation = 0
+    /// The file whose playback last stopped part way, and where (seconds): back on it, the
+    /// player is put at that place, so Play goes on from there (issue 326). One for the app,
+    /// as the pane of another tab or window may be the one that shows the file next.
+    private static var resume: (url: URL, at: Double)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -56,6 +61,20 @@ final class PreviewPane: FlippedView {
     /// name and properties beside it (preview_wide.rs).
     var atBottom = false { didSet { if atBottom != oldValue { needsLayout = true; needsDisplay = true } } }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        let p = Palette.of(self)
+        nameLabel.textColor = p.text
+        empty.textColor = p.textSecondary
+        for pair in rows.subviews.chunked(2) {
+            guard pair.count == 2, let key = pair[0] as? NSTextField, let value = pair[1] as? NSTextField else { continue }
+            key.textColor = p.textSecondary
+            value.textColor = p.text
+        }
+        needsLayout = true
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         // the divider on the side next to the list (`border_l_1`, or `border_t_1` at the bottom)
         let p = Palette.of(self)
@@ -76,6 +95,18 @@ final class PreviewPane: FlippedView {
 
     /// `p_3 gap_3`: the picture 232 high, the name, then the property rows.
     private func layoutContent() {
+        let details = AppSettings.previewDetails
+        nameLabel.isHidden = !details
+        rows.isHidden = !details
+        if !details {
+            // only the picture, as large as the pane
+            let w = scroll.contentSize.width, h = scroll.contentSize.height
+            visualBox.frame = NSRect(x: 12, y: 12, width: w - 24, height: h - 24)
+            quickLook?.frame = visualBox.bounds
+            iconView.frame = NSRect(x: (w - 24 - 96) / 2, y: (h - 24 - 96) / 2, width: 96, height: 96)
+            content.frame = NSRect(x: 0, y: 0, width: w, height: h)
+            return
+        }
         if atBottom { return layoutWide() }
         let w = scroll.contentSize.width
         let inner = w - 24
@@ -130,6 +161,7 @@ final class PreviewPane: FlippedView {
     /// Shows `url` (the focused item), or the empty prompt for nil.
     func show(_ url: URL?) {
         guard url != shown || url == nil else { return }
+        rememberPlace()
         shown = url
         generation += 1
         let none = url == nil
@@ -158,6 +190,7 @@ final class PreviewPane: FlippedView {
             quickLook?.isHidden = false
             iconView.isHidden = true
             quickLook?.previewItem = url as NSURL
+            if let r = Self.resume, r.url == url { putBack(at: r.at, gen: generation, tries: 20) }
         }
         setProperties(Self.quickProperties(url, folder: folder))
         // the slow ones (folder contents, picture size, duration) come when they are known
@@ -172,6 +205,43 @@ final class PreviewPane: FlippedView {
             }
         }
         needsLayout = true
+    }
+
+    /// Quick Look's player, when the shown item is a sound or a video it has loaded.
+    private var player: AVPlayer? {
+        func find(_ v: NSView) -> AVPlayerView? {
+            if let p = v as? AVPlayerView { return p }
+            for s in v.subviews { if let p = find(s) { return p } }
+            return nil
+        }
+        return quickLook.flatMap(find)?.player
+    }
+
+    /// Before the pane shows something else: where the shown file's playback stopped. One that
+    /// had hardly begun or was at its end starts over next time (preview.rs `left_at`).
+    private func rememberPlace() {
+        guard let url = shown, let p = player, let item = p.currentItem else { return }
+        let at = p.currentTime().seconds, length = item.duration.seconds
+        let edge = 2.0
+        if length.isFinite, length > 0, at >= edge, at < length - edge {
+            Self.resume = (url, at)
+        } else if Self.resume?.url == url {
+            Self.resume = nil
+        }
+        p.pause()
+    }
+
+    /// Puts the newly shown file's player at `at` once Quick Look has made it.
+    private func putBack(at: Double, gen: Int, tries: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == gen, tries > 0 else { return }
+                guard let p = self.player, p.currentItem?.status == .readyToPlay else {
+                    return self.putBack(at: at, gen: gen, tries: tries - 1)
+                }
+                p.seek(to: CMTime(seconds: at, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+        }
     }
 
     /// Forgets what it showed, so the next `show` reads it again (the file changed).
@@ -214,6 +284,25 @@ final class PreviewPane: FlippedView {
 
     nonisolated private static func quickPropertiesRaw(_ url: URL) -> URLResourceValues? { try? url.resourceValues(forKeys: keys) }
 
+    /// The box shown when the pointer rests on an item (Explorer's info tip, folder_view.rs
+    /// `item_tooltip_text`): its name, then type, size, dates and a picture's dimensions.
+    static func hoverDetails(_ url: URL, folder: Bool) -> String {
+        let v = quickPropertiesRaw(url)
+        var lines = [FileManager.default.displayName(atPath: url.path)]
+        func add(_ k: String, _ value: String?) { if let value, !value.isEmpty { lines.append("\(k): \(value)") } }
+        add(String(localized: "Type"), v?.localizedTypeDescription ?? (folder ? String(localized: "Folder") : nil))
+        if !folder { add(String(localized: "Size"), v?.fileSize.map { formatSize(bytes: UInt64($0)) }) }
+        if !folder, let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+            let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int
+        {
+            add(String(localized: "Dimensions"), "\(w) × \(h)")
+        }
+        add(String(localized: "Modified"), when(v?.contentModificationDate))
+        add(String(localized: "Created"), when(v?.creationDate))
+        return lines.joined(separator: "\n")
+    }
+
     private static func quickProperties(_ url: URL, folder: Bool) -> [(String, String)] {
         let v = quickPropertiesRaw(url)
         var out: [(String, String)] = []
@@ -238,7 +327,14 @@ final class PreviewPane: FlippedView {
         if folder {
             let n = (try? FileManager.default.contentsOfDirectory(atPath: url.path).count) ?? 0
             out.append((String(localized: "Contains"), n == 1 ? String(localized: "1 item") : String(localized: "\(n) items")))
-            out.append((String(localized: "Size"), formatSize(bytes: folderSize(path: url.path))))
+            // a folder at the root of a disk (Users, System, Applications…) is most of the disk:
+            // its size waits for "Calculate size", as in the list (issue 324)
+            let parent = url.deletingLastPathComponent()
+            let atRoot = parent.path == "/" || ((try? parent.resourceValues(forKeys: [.isVolumeKey]).isVolume) ?? false)
+            let isVolume = (try? url.resourceValues(forKeys: [.isVolumeKey]).isVolume) ?? false
+            if !atRoot && !isVolume {
+                out.append((String(localized: "Size"), formatSize(bytes: folderSize(path: url.path))))
+            }
         } else if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
             let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
             let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int

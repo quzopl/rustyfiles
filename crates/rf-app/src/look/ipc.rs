@@ -17,6 +17,8 @@ pub fn app_name() -> String {
 }
 const PREFIX: &str = "\u{1}dl:";
 const TO_APP_PREFIX: &str = "\u{1}directlook:";
+/// Between the two paths of [`Msg::Compare`].
+const PAIR: char = '\u{1F}';
 
 /// DirectLook'a giden ileti.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,12 +29,16 @@ pub enum Msg {
     Toggle(PathBuf),
     /// Seçim değişti: açıksa bu dosyaya geç, değilse bir şey yapma.
     Follow(PathBuf),
+    /// Two files side by side (Space on two selected files): left, right.
+    Compare(PathBuf, PathBuf),
     Close,
     /// Ayar dosyası değişti.
     Reload,
     Quit,
     /// Yalnız çalışsın (arka planda başlatma).
     Wake,
+    /// The icon in the notification area is to be looked at again (rustyfiles' own came or went; see `app::sync_tray`).
+    TrayAgain,
 }
 
 impl Msg {
@@ -42,10 +48,13 @@ impl Msg {
             Msg::Show(p, o) => format!("{PREFIX}show|{}|{}", opts(o), p.display()),
             Msg::Toggle(p) => format!("{PREFIX}toggle|{}", p.display()),
             Msg::Follow(p) => format!("{PREFIX}follow|{}", p.display()),
+            // (U+001F, which no Windows path holds, parts the two)
+            Msg::Compare(a, b) => format!("{PREFIX}compare|{}{PAIR}{}", a.display(), b.display()),
             Msg::Close => format!("{PREFIX}close"),
             Msg::Reload => format!("{PREFIX}reload"),
             Msg::Quit => format!("{PREFIX}quit"),
             Msg::Wake => String::new(),
+            Msg::TrayAgain => format!("{PREFIX}tray"),
         }
     }
 
@@ -70,9 +79,14 @@ impl Msg {
             }
             "toggle" => Msg::Toggle(PathBuf::from(arg)),
             "follow" => Msg::Follow(PathBuf::from(arg)),
+            "compare" => {
+                let (a, b) = arg.split_once(PAIR)?;
+                Msg::Compare(PathBuf::from(a), PathBuf::from(b))
+            }
             "close" => Msg::Close,
             "reload" => Msg::Reload,
             "quit" => Msg::Quit,
+            "tray" => Msg::TrayAgain,
             _ => return None,
         })
     }
@@ -158,14 +172,18 @@ mod tests {
             Msg::Show(p.clone(), ShowOpts { topmost: true, pin: false }),
             Msg::Toggle(p.clone()),
             Msg::Follow(p.clone()),
+            Msg::Compare(p.clone(), PathBuf::from(r"D:\yedek\ş|x.mp4")),
             Msg::Close,
             Msg::Reload,
             Msg::Quit,
             Msg::Wake,
+            Msg::TrayAgain,
         ] {
             assert_eq!(Msg::decode(&m.encode()), Some(m.clone()), "{m:?}");
         }
         assert_eq!(Msg::decode(r"C:\klasör"), None);
+        // a pair without its second path is no message
+        assert_eq!(Msg::decode("\u{1}dl:compare|C:\\a.txt"), None);
         assert_eq!(Msg::decode(""), Some(Msg::Wake));
     }
 

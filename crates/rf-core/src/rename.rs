@@ -15,11 +15,19 @@ pub struct RenameItem {
     pub is_dir: bool,
     /// Modified time, ms since the Unix epoch (used by `{date}`).
     pub modified_ms: i64,
+    /// Created time, ms since the Unix epoch (used by `{created}`; 0 when unknown).
+    pub created_ms: i64,
 }
 
 impl RenameItem {
     pub fn new(name: impl Into<String>, is_dir: bool, modified_ms: i64) -> Self {
-        Self { name: name.into(), is_dir, modified_ms }
+        Self { name: name.into(), is_dir, modified_ms, created_ms: 0 }
+    }
+
+    /// The item with its creation time (for `{created}`).
+    pub fn with_created(mut self, created_ms: i64) -> Self {
+        self.created_ms = created_ms;
+        self
     }
 }
 
@@ -33,7 +41,7 @@ pub enum CaseKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     FindReplace { find: String, replace: String, case_insensitive: bool, regex: bool },
-    /// `{n}` / `{n:03}` counter, `{name}` stem, `{ext}` (no dot), `{date}` (YYYY-MM-DD).
+    /// `{n}` / `{n:03}` counter, `{name}` stem, `{ext}` (no dot), `{date}` modified, `{created}` created, `{today}` (YYYY-MM-DD).
     Pattern { pattern: String, start: i64, step: i64 },
     Case(CaseKind),
     PrefixSuffix { prefix: String, suffix: String },
@@ -54,25 +62,36 @@ impl RenameSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenameError {
-    #[error("Ad boş olamaz")]
     Empty,
-    #[error("Geçersiz karakter: < > : \" / \\ | ? * veya denetim karakteri")]
     InvalidChars,
-    #[error("Ad nokta veya boşlukla bitemez")]
     TrailingDotSpace,
-    #[error("Ayrılmış Windows adı")]
     Reserved,
-    #[error("Ad çok uzun")]
     TooLong,
-    #[error("Aynı ada çıkan başka bir öğe var")]
     Duplicate,
-    #[error("Klasörde bu ada sahip başka bir öğe var")]
     Exists,
-    #[error("Geçersiz düzenli ifade: {0}")]
     BadRegex(String),
 }
+
+// Written by hand, not with thiserror, so that each text goes through the user's language (issue 1225).
+impl std::fmt::Display for RenameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::tr::tr;
+        match self {
+            RenameError::Empty => f.write_str(tr("Ad boş olamaz")),
+            RenameError::InvalidChars => f.write_str(tr("Geçersiz karakter: < > : \" / \\ | ? * veya denetim karakteri")),
+            RenameError::TrailingDotSpace => f.write_str(tr("Ad nokta veya boşlukla bitemez")),
+            RenameError::Reserved => f.write_str(tr("Ayrılmış Windows adı")),
+            RenameError::TooLong => f.write_str(tr("Ad çok uzun")),
+            RenameError::Duplicate => f.write_str(tr("Aynı ada çıkan başka bir öğe var")),
+            RenameError::Exists => f.write_str(tr("Klasörde bu ada sahip başka bir öğe var")),
+            RenameError::BadRegex(e) => f.write_str(&tr("Geçersiz düzenli ifade: {error}").replace("{error}", e)),
+        }
+    }
+}
+
+impl std::error::Error for RenameError {}
 
 /// (stem, ext-with-dot). A leading dot alone (".gitignore") is not an extension.
 pub fn split_ext(name: &str, is_dir: bool) -> (&str, &str) {
@@ -83,6 +102,21 @@ pub fn split_ext(name: &str, is_dir: bool) -> (&str, &str) {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     }
+}
+
+/// Extensions Windows Explorer marks `NeverShowExt` (shortcuts).
+pub const SHORTCUT_EXTENSIONS: [&str; 4] = ["lnk", "url", "pif", "appref-ms"];
+
+/// Whether `ext` (with or without a leading dot) is a shortcut extension.
+pub fn is_shortcut_ext(ext: &str) -> bool {
+    let ext = ext.strip_prefix('.').unwrap_or(ext);
+    SHORTCUT_EXTENSIONS.iter().any(|s| ext.eq_ignore_ascii_case(s))
+}
+
+/// Whether `name` ends in a shortcut extension (leading-dot-only names like `".lnk"` are false).
+pub fn has_shortcut_ext(name: &str) -> bool {
+    let (_, ext) = split_ext(name, false);
+    is_shortcut_ext(ext)
 }
 
 fn title_case(s: &str) -> String {
@@ -125,12 +159,21 @@ pub fn expand_template(pattern: &str, mut lookup: impl FnMut(&str) -> Option<Str
     out
 }
 
-/// Expands `{n}`, `{n:03}`, `{name}`, `{ext}`, `{date}`; unknown braces are kept literally.
-fn expand_pattern(pattern: &str, n: i64, stem: &str, ext: &str, date: &str) -> String {
+/// The dates a pattern can take (YYYY-MM-DD): modified, created and today (issue 435).
+struct Dates {
+    modified: String,
+    created: String,
+    today: String,
+}
+
+/// Expands `{n}`, `{n:03}`, `{name}`, `{ext}`, `{date}`, `{created}`, `{today}`; unknown braces are kept literally.
+fn expand_pattern(pattern: &str, n: i64, stem: &str, ext: &str, dates: &Dates) -> String {
     expand_template(pattern, |tok| match tok {
         "name" => Some(stem.to_string()),
         "ext" => Some(ext.trim_start_matches('.').to_string()),
-        "date" => Some(date.to_string()),
+        "date" => Some(dates.modified.clone()),
+        "created" => Some(dates.created.clone()),
+        "today" => Some(dates.today.clone()),
         "n" => Some(n.to_string()),
         t if t.starts_with("n:") => t[2..].parse::<usize>().ok().map(|w| format!("{n:0w$}", w = w.min(32))),
         _ => None,
@@ -143,6 +186,30 @@ const RESERVED: [&str; 22] = [
 ];
 
 /// Validates a single file name against Windows rules.
+/// File Explorer's rule for several items renamed to one name (discussion 1214): when every new name is the same, they become
+/// "name (1)", "name (2)", ... in order, the number before the extension ("photo (2).jpg"). `None` when the names differ (a pattern
+/// made them different already) or there is only one. `taken` says whether a name is used by another item of the folder (compared
+/// without case); such a number is skipped, as Explorer skips it.
+pub fn number_same_names(names: &[String], taken: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    if names.len() < 2 || names[0].is_empty() || names.iter().any(|n| n.to_lowercase() != names[0].to_lowercase()) {
+        return None;
+    }
+    let (stem, ext) = match names[0].rfind('.') {
+        Some(i) if i > 0 => (&names[0][..i], &names[0][i..]),
+        _ => (names[0].as_str(), ""),
+    };
+    let mut out = Vec::with_capacity(names.len());
+    let mut n = 1u32;
+    while out.len() < names.len() {
+        let candidate = format!("{stem} ({n}){ext}");
+        n += 1;
+        if !taken(&candidate) {
+            out.push(candidate);
+        }
+    }
+    Some(out)
+}
+
 pub fn validate(name: &str) -> Result<(), RenameError> {
     if name.trim().is_empty() {
         return Err(RenameError::Empty);
@@ -157,7 +224,8 @@ pub fn validate(name: &str) -> Result<(), RenameError> {
     if RESERVED.contains(&base.as_str()) {
         return Err(RenameError::Reserved);
     }
-    if name.chars().count() > 255 {
+    // Windows counts a name in UTF-16 units, not characters: 128 emoji are 256 units and cannot be made.
+    if name.encode_utf16().count() > 255 {
         return Err(RenameError::TooLong);
     }
     Ok(())
@@ -193,9 +261,14 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
         Mode::Pattern { pattern, start, step } => {
             let n = start.saturating_add(step.saturating_mul(idx as i64));
             let name_tok = if spec.include_ext { item.name.as_str() } else { stem };
-            // (the date is formatted only when the pattern uses it)
-            let date = if pattern.contains("{date") { format_date(item.modified_ms) } else { String::new() };
-            expand_pattern(pattern, n, name_tok, ext, &date)
+            // (a date is formatted only when the pattern uses it)
+            let when = |tok: &str, ms: i64| if pattern.contains(tok) { format_date(ms) } else { String::new() };
+            let dates = Dates {
+                modified: when("{date", item.modified_ms),
+                created: when("{created", item.created_ms),
+                today: when("{today", chrono::Local::now().timestamp_millis()),
+            };
+            expand_pattern(pattern, n, name_tok, ext, &dates)
         }
         Mode::Case(k) => {
             // The extension (when included) is never cased with locale rules: ".AVI" must
@@ -278,9 +351,174 @@ pub fn plan(pairs: &[(String, String)], tmp: impl Fn(usize) -> String) -> Vec<St
     out
 }
 
+/// A name typed or pasted with characters Windows does not allow, made into one it does, the way a person would have written it:
+/// a colon becomes " - " ("Episode 1: The Beginning" is "Episode 1 - The Beginning"), a slash, a backslash and a bar become "-" (so
+/// "1/2" stays readable as "1-2" instead of turning into "12"), a double quote becomes a single one, and `* ? < >` and control
+/// characters go. Runs of spaces are made one, and the spaces and dots Windows takes off a name's end go too. A name that is fine is
+/// given back as it is.
+///
+/// Issue 370: a single such character made the rename fail, and what had been typed was lost. Explorer only says the name is wrong.
+pub fn tidy_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 8);
+    for c in name.chars() {
+        match c {
+            ':' => out.push_str(if out.ends_with(' ') { "- " } else { " - " }),
+            '/' | '\\' | '|' => out.push('-'),
+            '"' => out.push('\''),
+            '*' | '?' | '<' | '>' => {}
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    let mut single = String::with_capacity(out.len());
+    for c in out.chars() {
+        if !(c == ' ' && single.ends_with(' ')) {
+            single.push(c);
+        }
+    }
+    single.trim_start().trim_end_matches([' ', '.']).to_string()
+}
+
+// ------------------------------------------------------------------ several names edited in place at once (issue 435)
+
+/// One edit of the leading name box while several items are renamed in place: of the text before it, `front` characters at the start
+/// and `back` at the end stayed, the `removed` characters between them were replaced by `inserted`. Counted in characters, not bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub front: usize,
+    pub back: usize,
+    pub removed: usize,
+    pub inserted: String,
+    /// The text of the `front` and `back` characters (what stayed of the leading name on each side).
+    pub head: String,
+    pub tail: String,
+}
+
+/// The edit that turns `before` into `after` (each keystroke is one: a typed or deleted character, a paste, a selection replaced).
+pub fn edit_between(before: &str, after: &str) -> Edit {
+    let a: Vec<char> = before.chars().collect();
+    let b: Vec<char> = after.chars().collect();
+    let front = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let back = a[front..].iter().rev().zip(b[front..].iter().rev()).take_while(|(x, y)| x == y).count();
+    Edit {
+        front,
+        back,
+        removed: a.len() - front - back,
+        inserted: b[front..b.len() - back].iter().collect(),
+        head: a[..front].iter().collect(),
+        tail: a[a.len() - back..].iter().collect(),
+    }
+}
+
+/// `edit` (made in another name) done to `name`. It is placed from the START of the name or from its END: from the side whose kept
+/// text this name shares (a name that ends in the leading name's ".txt" but starts otherwise is edited from the end), and where both
+/// or neither match, from the side the edit was nearer to in the leading name (typing at the beginning, Home then Delete: the start;
+/// typing at the end, End then Backspace: the end). So names of different lengths change alike: "File1", "File22" with Home, Delete
+/// give "ile1", "ile22". When the whole leading name was replaced (`front` and `back` both 0) every name becomes the new text.
+pub fn apply_edit(name: &str, edit: &Edit) -> String {
+    let c: Vec<char> = name.chars().collect();
+    if edit.front == 0 && edit.back == 0 {
+        return edit.inserted.clone();
+    }
+    let len = c.len();
+    let (head_ok, tail_ok) = (name.starts_with(&edit.head), name.ends_with(&edit.tail));
+    let from_start = match (head_ok, tail_ok) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => edit.front <= edit.back,
+    };
+    let (start, end) = if from_start {
+        let start = edit.front.min(len);
+        (start, (start + edit.removed).min(len))
+    } else {
+        let end = len.saturating_sub(edit.back);
+        (end.saturating_sub(edit.removed), end)
+    };
+    let mut out: String = c[..start].iter().collect();
+    out.push_str(&edit.inserted);
+    out.extend(&c[end..]);
+    out
+}
+
+/// The tokens the in-place rename can insert ({n:02}, {today}, {created}, {date}), filled in for one item: `n` is its place in the
+/// view (from 1), the dates are the item's own. Other braces stay as they are.
+pub fn fill_tokens(text: &str, n: i64, modified_ms: i64, created_ms: i64) -> String {
+    let dates = Dates { modified: format_date(modified_ms), created: format_date(created_ms), today: chrono::Local::now().format("%Y-%m-%d").to_string() };
+    expand_template(text, |tok| match tok {
+        "date" => Some(dates.modified.clone()),
+        "created" => Some(dates.created.clone()),
+        "today" => Some(dates.today.clone()),
+        "n" => Some(n.to_string()),
+        t if t.starts_with("n:") => t[2..].parse::<usize>().ok().map(|w| format!("{n:0w$}", w = w.min(32))),
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    /// Discussion 1214: several items renamed to one name are numbered as File Explorer numbers them.
+    #[test]
+    fn several_items_renamed_to_one_name_are_numbered() {
+        let same = vec!["Holiday".to_string(); 3];
+        assert_eq!(super::number_same_names(&same, |_| false).unwrap(), ["Holiday (1)", "Holiday (2)", "Holiday (3)"]);
+        let with_ext = vec!["photo.jpg".to_string(), "PHOTO.jpg".to_string()];
+        assert_eq!(super::number_same_names(&with_ext, |_| false).unwrap(), ["photo (1).jpg", "photo (2).jpg"]);
+        // a number another item of the folder already has is skipped
+        assert_eq!(super::number_same_names(&same[..2], |n| n == "Holiday (1)").unwrap(), ["Holiday (2)", "Holiday (3)"]);
+        assert!(super::number_same_names(&["a".to_string(), "b".to_string()], |_| false).is_none(), "different names stay");
+        assert!(super::number_same_names(&["a".to_string()], |_| false).is_none(), "one item stays");
+        assert_eq!(super::number_same_names(&vec![".env".to_string(); 2], |_| false).unwrap(), [".env (1)", ".env (2)"]);
+    }
+
+    /// Issue 370's own examples, and the rest of the characters.
+    #[test]
+    fn a_name_with_characters_windows_refuses_is_tidied_as_written() {
+        use super::tidy_name;
+        assert_eq!(tidy_name("Report: draft 2026?.txt"), "Report - draft 2026.txt");
+        assert_eq!(tidy_name("Notes: Q4 \"final\""), "Notes - Q4 'final'");
+        assert_eq!(tidy_name("Episode 1: The Beginning"), "Episode 1 - The Beginning");
+        assert_eq!(tidy_name("Episode 1 : The Beginning"), "Episode 1 - The Beginning", "no double spaces around the dash");
+        assert_eq!(tidy_name("AC/DC 1\\2 | live"), "AC-DC 1-2 - live");
+        assert_eq!(tidy_name("what? <why>*"), "what why");
+        assert_eq!(tidy_name("trailing dots..  "), "trailing dots");
+        assert_eq!(tidy_name("a\tb"), "ab", "control characters go");
+        assert_eq!(tidy_name("fine name.txt"), "fine name.txt", "a good name is left as it is");
+        assert_eq!(tidy_name("???"), "", "nothing left: the caller says so");
+    }
+
     use super::*;
+
+    #[test]
+    fn an_edit_in_one_name_happens_in_all_of_them() {
+        let all = |names: &[&str], before: &str, after: &str| -> Vec<String> {
+            let e = edit_between(before, after);
+            names.iter().map(|n| apply_edit(n, &e)).collect()
+        };
+        // the issue's own example: Home, Delete
+        assert_eq!(all(&["File1", "File2", "File33"], "File1", "ile1"), ["ile1", "ile2", "ile33"]);
+        // typed at the start and at the end
+        assert_eq!(all(&["a", "bbb"], "a", "Xa"), ["Xa", "Xbbb"]);
+        assert_eq!(all(&["a", "bbb"], "a", "a_x"), ["a_x", "bbb_x"]);
+        // End, Backspace
+        assert_eq!(all(&["File1", "File22"], "File1", "File"), ["File", "File2"]);
+        // before the extension, when it is shown
+        assert_eq!(all(&["a.txt", "long name.txt"], "a.txt", "a 2.txt"), ["a 2.txt", "long name 2.txt"]);
+        // the whole name replaced
+        assert_eq!(all(&["one", "three"], "one", "P"), ["P", "P"]);
+        // a name too short to reach the edited part stays as it is
+        assert_eq!(all(&["abcdef", "ab"], "abcdef", "abf"), ["abf", "ab"]);
+        // characters, not bytes
+        assert_eq!(all(&["Özet", "Çiçek"], "Özet", "zet"), ["zet", "içek"]);
+    }
+
+    #[test]
+    fn the_inserted_tokens_are_filled_for_each_item() {
+        assert_eq!(fill_tokens("Trip_{n:02}", 7, 0, 0), "Trip_07");
+        assert_eq!(fill_tokens("{n}-{weird}", 3, 0, 0), "3-{weird}");
+        let day = 1_700_000_000_000; // 2023-11-14/15 depending on the zone
+        assert!(fill_tokens("{date}", 1, day, 0).starts_with("2023-11-1"));
+        assert_eq!(fill_tokens("{today}", 1, 0, 0), chrono::Local::now().format("%Y-%m-%d").to_string());
+    }
 
     fn items(n: &[&str]) -> Vec<RenameItem> {
         n.iter().map(|s| RenameItem::new(*s, false, 0)).collect()
@@ -314,6 +552,15 @@ mod tests {
         let mut s = pat("{name}.{ext}", 1, 1);
         s.include_ext = true;
         assert_eq!(ok(compute(&items(&["a.b"]), &s)), ["a.b.b"]);
+    }
+
+    #[test]
+    fn created_and_today_tokens() {
+        let it = vec![RenameItem::new("a.txt", false, 1_700_000_000_000).with_created(1_600_000_000_000)];
+        let r = ok(compute(&it, &pat("{created}_{today}", 1, 1)));
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert!(r[0].starts_with("2020-09-1"), "{r:?}");
+        assert!(r[0].contains(&format!("_{today}")), "{r:?}");
     }
 
     #[test]
@@ -378,6 +625,16 @@ mod tests {
         assert_eq!(compute(&items(&["a"]), &s)[0], Err(RenameError::Exists));
     }
 
+    /// Windows limits a name to 255 UTF-16 units, not 255 characters: 128 emoji are 256 units and
+    /// cannot be made, though they are only 128 characters. The organizer already counts units.
+    #[test]
+    fn a_name_too_long_in_utf16_units_is_refused() {
+        assert_eq!(validate(&"a".repeat(255)), Ok(()));
+        assert_eq!(validate(&"a".repeat(256)), Err(RenameError::TooLong));
+        assert_eq!(validate(&"😀".repeat(127)), Ok(()));
+        assert_eq!(validate(&"😀".repeat(128)), Err(RenameError::TooLong));
+    }
+
     #[test]
     fn swap_names_are_valid() {
         // Reversing a<->b: targets equal each other's old names but are distinct, so no conflict.
@@ -405,5 +662,20 @@ mod tests {
         let want: HashSet<String> = ["b", "c", "y", "same"].iter().map(|s| s.to_string()).collect();
         assert_eq!(fs, want);
         assert_eq!(plan(&[("a.txt".into(), "A.txt".into())], |i| format!("~t{i}")), vec![st("a.txt", "A.txt")]);
+    }
+
+    #[test]
+    fn shortcut_extensions_match_case_insensitively() {
+        for ext in ["lnk", ".lnk", "LNK", ".URL", "pif", ".PIF", "appref-ms", ".AppRef-MS"] {
+            assert!(is_shortcut_ext(ext), "{ext}");
+        }
+        for ext in ["", ".", "txt", ".exe", "lnkx", "my-lnk"] {
+            assert!(!is_shortcut_ext(ext), "{ext}");
+        }
+        assert!(has_shortcut_ext("4-Media.lnk"));
+        assert!(has_shortcut_ext("Site.URL"));
+        assert!(has_shortcut_ext("My.App.appref-ms"));
+        assert!(!has_shortcut_ext(".lnk"));
+        assert!(!has_shortcut_ext("report.pdf"));
     }
 }

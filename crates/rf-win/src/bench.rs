@@ -47,6 +47,15 @@ pub enum AppKind {
     Explorer,
     Files,
     FilePilot,
+    /// Arke (github.com/Koimsurai/Arke), another Rust and GPUI file manager for Windows.
+    Arke,
+    /// Explorer++ (explorerplusplus.com), open source, Win32.
+    ExplorerPlusPlus,
+    /// Double Commander (doublecmd.sourceforge.io), open source, two panes, Lazarus.
+    DoubleCommander,
+    /// Sigma File Manager (github.com/aleksey-hoffman/sigma-file-manager), open source, Electron. It takes no folder from the
+    /// command line: only its start (to its own home page) is measured.
+    Sigma,
 }
 
 impl AppKind {
@@ -56,7 +65,22 @@ impl AppKind {
             AppKind::Explorer => "File Explorer",
             AppKind::Files => "Files",
             AppKind::FilePilot => "File Pilot",
+            AppKind::Arke => "Arke",
+            AppKind::ExplorerPlusPlus => "Explorer++",
+            AppKind::DoubleCommander => "Double Commander",
+            AppKind::Sigma => "Sigma File Manager",
         }
+    }
+
+    /// Whether the app's window title names the folder it opened (the window is found by that); else it is the started process's
+    /// own big window (Double Commander's title is its name and version, Sigma's its name).
+    pub fn titles_its_folder(self) -> bool {
+        !matches!(self, AppKind::DoubleCommander | AppKind::Sigma)
+    }
+
+    /// Whether it opens a folder given on the command line (Sigma does not: its open tests are left out).
+    pub fn opens_a_folder(self) -> bool {
+        self != AppKind::Sigma
     }
 }
 
@@ -80,14 +104,76 @@ pub fn detect() -> Vec<App> {
             out.push(App { kind: AppKind::Files, exe, env: Vec::new() });
         }
     }
-    if let Some(exe) = file_pilot() {
+    if let Some(exe) = installed_exe(|name| name.contains("file pilot") || name.contains("filepilot")) {
         out.push(App { kind: AppKind::FilePilot, exe, env: Vec::new() });
+    }
+    if let Some(exe) = arke() {
+        out.push(App { kind: AppKind::Arke, exe, env: Vec::new() });
+    }
+    // the open source ones, installed or (for a measuring run) named by an environment variable: their portable copies can be anywhere
+    let others: [(AppKind, &str, fn(&str) -> bool, &str); 3] = [
+        (AppKind::ExplorerPlusPlus, "RF_BENCH_EXPLORERPP", |n| n.contains("explorer++"), "explorer++.exe"),
+        (AppKind::DoubleCommander, "RF_BENCH_DOUBLECMD", |n| n.contains("double commander"), "doublecmd.exe"),
+        (AppKind::Sigma, "RF_BENCH_SIGMA", |n| n.contains("sigma file manager"), "sigma file manager.exe"),
+    ];
+    for (kind, var, installed, file) in others {
+        let exe = std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| installed_exe(installed))
+            .or_else(|| running_exe(|f| f.eq_ignore_ascii_case(file)));
+        if let Some(exe) = exe {
+            out.push(App { kind, exe, env: Vec::new() });
+        }
     }
     out
 }
 
-/// File Pilot's executable, from its uninstall entry (per user or per machine).
-fn file_pilot() -> Option<PathBuf> {
+/// Arke's executable: its installer's uninstall entry, Scoop's copy, else the program of an Arke that is running (its portable exe
+/// can be anywhere, and it keeps running in the background by default).
+fn arke() -> Option<PathBuf> {
+    if let Some(exe) = installed_exe(|name| name == "arke" || name.starts_with("arke ")) {
+        return Some(exe);
+    }
+    let scoop = std::env::var_os("SCOOP").map(PathBuf::from).or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("scoop")));
+    if let Some(exe) = scoop.map(|s| s.join(r"apps\arke\current\arke.exe")).filter(|p| p.is_file()) {
+        return Some(exe);
+    }
+    running_exe(|file| is_arke_exe(file))
+}
+
+/// Whether a program's file name is Arke's: `arke.exe` or a release's `arke-<version>.exe` (not its setup or another tool).
+pub fn is_arke_exe(file: &str) -> bool {
+    let f = file.to_ascii_lowercase();
+    let Some(stem) = f.strip_suffix(".exe") else { return false };
+    stem == "arke" || stem.strip_prefix("arke-").is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()) && !v.contains("setup"))
+}
+
+/// The full path of a running program whose file name `matches` (the first found).
+fn running_exe(matches: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = None;
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            if matches(&String::from_utf16_lossy(&e.szExeFile[..n])) {
+                found = Proc::open(e.th32ProcessID).map(|p| PathBuf::from(p.image())).filter(|p| p.is_file());
+                if found.is_some() {
+                    break;
+                }
+            }
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+/// The executable of an installed program whose uninstall entry's name (lower case) `matches` (per user or per machine).
+fn installed_exe(matches: impl Fn(&str) -> bool) -> Option<PathBuf> {
     use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW};
     const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
@@ -104,8 +190,8 @@ fn file_pilot() -> Option<PathBuf> {
                 break;
             }
             let sub = format!(r"{UNINSTALL}\{}", String::from_utf16_lossy(&name[..len as usize]));
-            let display = reg_string(root, &sub, "DisplayName").unwrap_or_default();
-            if !display.to_lowercase().contains("file pilot") && !display.to_lowercase().contains("filepilot") {
+            let display = reg_string(root, &sub, "DisplayName").unwrap_or_default().to_lowercase();
+            if !matches(display.trim()) {
                 continue;
             }
             let icon = reg_string(root, &sub, "DisplayIcon").unwrap_or_default();
@@ -163,6 +249,19 @@ struct Win {
     hwnd: isize,
     pid: u32,
     title: String,
+}
+
+/// Whether process `pid` runs `exe` (an Electron app's window belongs to a child process of the one started, or to the copy
+/// already running).
+fn runs_exe(pid: u32, exe: &Path) -> bool {
+    let want = exe.to_string_lossy().replace('/', "\\").to_lowercase();
+    Proc::open(pid).is_some_and(|p| p.image().replace('/', "\\").to_lowercase() == want)
+}
+
+/// A main window, not one of the small helper windows an app makes (tray icons, message windows).
+fn big_window(h: isize) -> bool {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd(h), &mut r) }.is_ok() && r.right - r.left >= 400 && r.bottom - r.top >= 300
 }
 
 fn windows() -> Vec<Win> {
@@ -360,6 +459,11 @@ pub fn measure_launch(app: &App, arg: &std::ffi::OsStr, title: &str, quiet: Dura
     for (k, v) in &app.env {
         cmd.env(k, v);
     }
+    // File Explorer's window is the one measured: "Catch Explorer windows" must leave it alone (issue 1326: it was taken over and
+    // opened in rustyfiles, so Explorer's half measured nothing)
+    if app.kind == AppKind::Explorer {
+        crate::explorer_catch::quiet_for(timeout + Duration::from_secs(2));
+    }
     let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("{}: {e}", app.exe.display()))?;
     let child_pid = child.id();
 
@@ -376,7 +480,7 @@ pub fn measure_launch(app: &App, arg: &std::ffi::OsStr, title: &str, quiet: Dura
             // user's copy; started as a single instance, it hands the folder to the running one
             // (the test's own, with the test's settings)
             !before.contains(&w.hwnd)
-                && w.title.contains(&leaf)
+                && if app.kind.titles_its_folder() { w.title.contains(&leaf) } else { (w.pid == child_pid || runs_exe(w.pid, &app.exe)) && big_window(w.hwnd) }
                 && (app.kind != AppKind::Rustyfiles || !app.env.iter().any(|(k, _)| k == "RUSTYFILES_MULTI_INSTANCE") || w.pid == child_pid)
         });
         if let Some(w) = found {
@@ -387,7 +491,8 @@ pub fn measure_launch(app: &App, arg: &std::ffi::OsStr, title: &str, quiet: Dura
     let window_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let h = hwnd(win.hwnd);
     unsafe {
-        let _ = MoveWindow(h, 80, 80, SIZE.0, SIZE.1, true);
+        let (x, y) = origin();
+        let _ = MoveWindow(h, x, y, SIZE.0, SIZE.1, true);
         // On top of everything, without taking the focus: Windows opens a window started from
         // the background behind the active one, and some apps draw less (or not at all) while
         // covered, which would skew the comparison. Every app is measured visible.
@@ -410,7 +515,7 @@ pub fn measure_launch(app: &App, arg: &std::ffi::OsStr, title: &str, quiet: Dura
     let mut timed_out = false;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            close(win.hwnd, &mut child, app.kind);
+            close(win.hwnd, &mut child, app);
             anyhow::bail!("cancelled");
         }
         if !unsafe { IsWindow(Some(h)) }.as_bool() {
@@ -441,7 +546,7 @@ pub fn measure_launch(app: &App, arg: &std::ffi::OsStr, title: &str, quiet: Dura
         }
         None => (0.0, 0, 0, 0, 0, String::new()),
     };
-    close(win.hwnd, &mut child, app.kind);
+    close(win.hwnd, &mut child, app);
     Ok(OpenResult {
         settled_ms: last_change.as_secs_f64() * 1000.0,
         window_ms,
@@ -457,9 +562,12 @@ pub fn measure_launch(app: &App, arg: &std::ffi::OsStr, title: &str, quiet: Dura
     })
 }
 
-/// Closes the window this run opened; waits up to 5 s. Our own child (rustyfiles) is ended if
-/// it is still there; other apps' processes never are.
-fn close(win: isize, child: &mut std::process::Child, kind: AppKind) {
+/// Closes the window this run opened; waits up to 5 s. Our own child (rustyfiles started as its own instance) is ended if it is
+/// still there; other apps' processes never are, and neither is a rustyfiles that runs on in the background by its settings (the
+/// "already running" measurement: ending it made every start a cold one).
+fn close(win: isize, child: &mut std::process::Child, app: &App) {
+    let kind = app.kind;
+    let own_instance = app.env.iter().any(|(k, _)| k == "RUSTYFILES_MULTI_INSTANCE");
     let h = hwnd(win);
     unsafe {
         let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -468,7 +576,7 @@ fn close(win: isize, child: &mut std::process::Child, kind: AppKind) {
     while unsafe { IsWindow(Some(h)) }.as_bool() && t.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(30));
     }
-    if kind == AppKind::Rustyfiles {
+    if kind == AppKind::Rustyfiles && own_instance {
         if t.elapsed() >= Duration::from_secs(5) || matches!(child.try_wait(), Ok(None)) {
             let deadline = Instant::now() + Duration::from_secs(3);
             while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
@@ -536,6 +644,36 @@ pub fn shell_copy_quiet(sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<
 
 #[cfg(test)]
 mod tests {
+    /// Issue 1326: with "Catch Explorer windows" on, a test folder opened in rustyfiles itself, its window was titled "rf-bench ..."
+    /// and the end of the open phase closed it with the others: the app quit in the middle of the test. Our own windows never go.
+    #[test]
+    fn the_test_never_closes_rustyfiles_own_windows() {
+        use super::{Win, to_close};
+        let w = |hwnd, pid, title: &str| Win { hwnd, pid, title: title.into() };
+        let wins = [w(1, 10, "rf-bench 100000 - File Explorer"), w(2, 20, "bench/rf-bench 100000 - rustyfiles"), w(3, 10, "Downloads")];
+        assert_eq!(to_close(&wins, 20), vec![1]);
+    }
+
+    /// Only the windows of the test folders are closed at the end of a run, whatever the app writes around the folder's name.
+    #[test]
+    fn only_test_folder_windows_count_as_left_over() {
+        assert!(super::is_test_title("rf-bench empty - Files"));
+        assert!(super::is_test_title("RF-BENCH 100000"));
+        assert!(!super::is_test_title("Documents - File Explorer"));
+        assert!(!super::is_test_title("bench notes.txt - Notepad"));
+    }
+
+    /// Arke's program by its file name, its setup and other programs not.
+    #[test]
+    fn arke_is_known_by_its_file_name() {
+        for yes in ["arke.exe", "Arke.EXE", "arke-0.10.2.exe", "arke-0.10.2-arm64.exe"] {
+            assert!(super::is_arke_exe(yes), "{yes}");
+        }
+        for no in ["arke-0.10.2-setup.exe", "arkenstone.exe", "arke", "arke-indexd.exe", "explorer.exe"] {
+            assert!(!super::is_arke_exe(no), "{no}");
+        }
+    }
+
     /// Task Manager's figure is read, and it is the smaller, resident part of what the process
     /// allocated.
     #[test]
@@ -571,7 +709,8 @@ pub struct Picture {
     pub png: Vec<u8>,
 }
 
-pub fn render_card(svg: &str, scale: f32) -> anyhow::Result<Picture> {
+/// `fonts`: font files the card names besides the system's (the brand fonts); read once, by the first call.
+pub fn render_card(svg: &str, scale: f32, fonts: &'static [&'static [u8]]) -> anyhow::Result<Picture> {
     use resvg::{tiny_skia, usvg};
     static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
     let opt = usvg::Options {
@@ -579,6 +718,9 @@ pub fn render_card(svg: &str, scale: f32) -> anyhow::Result<Picture> {
             .get_or_init(|| {
                 let mut db = usvg::fontdb::Database::new();
                 db.load_system_fonts();
+                for f in fonts {
+                    db.load_font_data(f.to_vec());
+                }
                 std::sync::Arc::new(db)
             })
             .clone(),
@@ -646,12 +788,25 @@ pub fn windows_of(pid: u32) -> Vec<(isize, String)> {
     windows().into_iter().filter(|w| w.pid == pid).map(|w| (w.hwnd, w.title)).collect()
 }
 
+/// Where measured windows go (screen pixels): 80,80, or `RF_BENCH_ORIGIN=x,y` to put them on another monitor, so the main one stays
+/// free for whoever sits at the computer while a long comparison runs.
+fn origin() -> (i32, i32) {
+    std::env::var("RF_BENCH_ORIGIN")
+        .ok()
+        .and_then(|v| {
+            let (x, y) = v.split_once(',')?;
+            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+        })
+        .unwrap_or((80, 80))
+}
+
 /// Puts a window on top at the measuring size without taking the focus (as [`measure_launch`]
 /// does for the windows it opens).
 pub fn place_on_top(hwnd_raw: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos};
     unsafe {
-        let _ = SetWindowPos(hwnd(hwnd_raw), Some(HWND_TOPMOST), 80, 80, SIZE.0, SIZE.1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let (x, y) = origin();
+        let _ = SetWindowPos(hwnd(hwnd_raw), Some(HWND_TOPMOST), x, y, SIZE.0, SIZE.1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 }
 
@@ -667,6 +822,27 @@ pub fn process_memory(pid: u32) -> Option<(u64, u64, u32)> {
 }
 
 /// Asks a window to close, as Alt+F4 does.
+/// Asks every window still showing one of the test folders (their names start with "rf-bench") to close: the last step of a run, for
+/// a window an app opened after its measurement gave up on it (Files kept one open overnight on 2026-12-02). Only `WM_CLOSE`, and only
+/// to windows whose title names a test folder.
+pub fn close_test_windows() -> usize {
+    let left = to_close(&windows(), std::process::id());
+    for &h in &left {
+        post_close(h);
+    }
+    left.len()
+}
+
+/// The test folders' windows of other programs: never one of this process (issue 1326: a folder the Explorer catch had opened in
+/// rustyfiles itself carries the test folder's name too, and closing it quit the app in the middle of the test).
+fn to_close(wins: &[Win], own_pid: u32) -> Vec<isize> {
+    wins.iter().filter(|w| w.pid != own_pid && is_test_title(&w.title)).map(|w| w.hwnd).collect()
+}
+
+fn is_test_title(title: &str) -> bool {
+    title.to_lowercase().contains("rf-bench")
+}
+
 pub fn post_close(hwnd_raw: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
     unsafe {

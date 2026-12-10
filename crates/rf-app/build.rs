@@ -59,7 +59,9 @@ fn locales() {
         })
         .collect();
     found.sort();
-    let mut out = String::from("pub const LOCALES: &[(&str, &str)] = &[\n");
+    // A `static`, not a `const`: a const is written out again where it is used, and the release build came to hold every translation
+    // twice (6.8 MB more in rustyfiles.exe and in directlook.exe, seen in 0.9.8 against 0.9.4, and a start some 14 ms longer: issue 289).
+    let mut out = String::from("pub static LOCALES: &[(&str, &str)] = &[\n");
     for (code, path) in &found {
         out += &format!("    ({code:?}, include_str!({:?})),\n", path.display().to_string());
     }
@@ -74,6 +76,7 @@ fn main() {
     println!("cargo:rerun-if-changed=rustyfiles.rc");
     println!("cargo:rerun-if-changed=directlook.rc");
     println!("cargo:rerun-if-changed=assets/rustyfiles.ico");
+    println!("cargo:rerun-if-changed=assets/directlook.ico");
     // each exe gets its own name (Windows shows FileDescription in Open with / Task Manager)
     // The .rc files say 0.1.0 as a placeholder: the version resource (Task Manager, Properties →
     // Details, Apps & features) gets the crate's real version, written into a copy in OUT_DIR.
@@ -84,11 +87,14 @@ fn main() {
         let ver = std::env::var("CARGO_PKG_VERSION").unwrap();
         let nums: Vec<u32> = ver.split(['.', '-', '+']).take(3).map(|p| p.parse().unwrap_or(0)).collect();
         let commas = format!("{},{},{},0", nums.first().unwrap_or(&0), nums.get(1).unwrap_or(&0), nums.get(2).unwrap_or(&0));
+        let out_assets = out.join("assets");
+        let _ = std::fs::create_dir_all(&out_assets);
+        let _ = std::fs::copy(dir.join("assets/rustyfiles.ico"), out_assets.join("rustyfiles.ico"));
+        let _ = std::fs::copy(dir.join("assets/directlook.ico"), out_assets.join("directlook.ico"));
         for (rc, bin) in [("rustyfiles.rc", "rustyfiles"), ("directlook.rc", "directlook")] {
             let text = std::fs::read_to_string(dir.join(rc)).expect("read .rc")
                 .replace("0,1,0,0", &commas)
-                .replace("\"0.1.0\"", &format!("\"{ver}\""))
-                .replace("\"assets/", &format!("\"{}/assets/", dir.display().to_string().replace('\\', "/")));
+                .replace("\"0.1.0\"", &format!("\"{ver}\""));
             let copy = out.join(rc);
             std::fs::write(&copy, text).expect("write .rc");
             embed_resource::compile_for(&copy, [bin], embed_resource::NONE).manifest_optional().expect("embed resources");

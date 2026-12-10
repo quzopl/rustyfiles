@@ -16,7 +16,7 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 /// The bar that lies over the content (a picture, a video) is shown only while the pointer is in the window's top strip, where the
-/// bar is (the user: "sadece üst bar hoverda görünsün"). While it is shown, the pointer's place is looked at this often ...
+/// bar is. While it is shown, the pointer's place is looked at this often ...
 const BAR_WATCH: Duration = Duration::from_millis(120);
 /// ... and the bar goes when this many looks in a row found the pointer away: about a third of a second, so a pointer that slips
 /// under the bar and comes back does not make it blink.
@@ -48,6 +48,8 @@ pub(crate) fn hwnd_of(window: &Window) -> isize {
 
 pub struct LookWindow {
     pub(crate) path: PathBuf,
+    /// The second file when two are compared (`path` is then the left one).
+    pub(crate) other: Option<PathBuf>,
     pub(crate) title: SharedString,
     pub(crate) pinned: bool,
     pub(crate) topmost: bool,
@@ -169,6 +171,11 @@ impl LookWindow {
                 window.remove_window();
             }
         })];
+        // Windows' light / dark switch: the tooltips and the other toolkit widgets follow it (issue 954)
+        subs.push(cx.observe_window_appearance(window, |_: &mut Self, _, cx| {
+            crate::settings::follow_system_appearance(cx);
+            cx.notify();
+        }));
         // Who changed the size? Right after our own resize it is us (the window may settle on a
         // size a pixel or a frame off the one asked for); any other change is the user's, and
         // that size is then kept for the next files.
@@ -191,9 +198,38 @@ impl LookWindow {
             window.focus(&focus, cx);
         }
         let hwnd = hwnd_of(window);
+        // Opened without the keyboard ("focus on open" off), the window is never active, so it never stops being active either and
+        // "close when another window is activated" did nothing (issue 235). Until it has been in front once, the window that was in
+        // front when it opened (the file manager) is watched instead: another one coming forward closes it.
+        if !cx.global::<LookSettings>().look_focus_on_open {
+            let opener = rf_win::window::foreground();
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                    let front = rf_win::window::foreground();
+                    if front == hwnd {
+                        // in front once: the activation observer above takes over
+                        return;
+                    }
+                    let gone = front != 0 && front != opener;
+                    let close = this
+                        .update(cx, |this, cx| gone && !this.pinned && cx.global::<LookSettings>().look_close_on_lost_focus)
+                        .unwrap_or(false);
+                    if this.upgrade().is_none() {
+                        return;
+                    }
+                    if close {
+                        let _ = cx.update(|window, _| window.remove_window());
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
         let title = file_title(&path);
         let mut v = Self {
             path,
+            other: None,
             title,
             pinned: false,
             topmost,
@@ -227,6 +263,13 @@ impl LookWindow {
         self.viewer.cleanup();
         self._loading = None;
         self.busy = false;
+        // two files: the comparison reads them off the UI thread itself, wherever they are
+        if let Some(other) = &self.other {
+            let (viewer, prepared) = super::viewers::compare::open(&self.path, other, cx);
+            self.viewer = viewer;
+            self.apply(prepared, resize, window, cx);
+            return;
+        }
         if rf_win::drives::slow_to_read(&self.path) {
             self.load_in_background(resize, window, cx);
             return;
@@ -274,8 +317,17 @@ impl LookWindow {
             let w = rf_win::look::win::work_area_of(self.hwnd);
             let work = Rect { x: w[0], y: w[1], w: w[2], h: w[3] };
             let size = geometry::fit(prepared.preferred, work, prepared.fit_ratio);
-            let old = Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: cur.0, h: cur.1 };
-            let r = geometry::relocate(old, size, work);
+            // The window as `set_rect` places it: its OUTER rectangle. GPUI's bounds are the client area (WM_MOVE / WM_SIZE), which
+            // lacks the invisible resize border at the bottom, so its middle lay a few pixels above the window's: every picture moved
+            // the window up by that much, until it reached the top edge and snapped to it (a Discord report, 1.0.5: "it glues to the
+            // top and sticks", issue 178 again).
+            let scale = window.scale_factor();
+            let old = match rf_win::window::rect(self.hwnd) {
+                Some((r, _)) => Rect { x: r[0] as f32 / scale, y: r[1] as f32 / scale, w: (r[2] - r[0]) as f32 / scale, h: (r[3] - r[1]) as f32 / scale },
+                None => Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: cur.0, h: cur.1 },
+            };
+            // (the size is the client area's: the window's own frame is added, see `outer_for_client`)
+            let r = geometry::relocate(old, geometry::outer_for_client(size, old, cur), work);
             self.resizing_until = Some(std::time::Instant::now() + Duration::from_millis(400));
             // Not from inside this update: SetWindowPos delivers the new size at once, while the
             // app is still borrowed, and GPUI drops it ("handling resize: RefCell already
@@ -333,6 +385,14 @@ impl LookWindow {
 
     pub(crate) fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.path = path;
+        self.other = None;
+        self.reload_viewer(true, window, cx);
+    }
+
+    /// Shows two files side by side; the next `set_path` goes back to one.
+    pub(crate) fn set_pair(&mut self, left: PathBuf, right: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.path = left;
+        self.other = Some(right);
         self.reload_viewer(true, window, cx);
     }
 
@@ -417,7 +477,7 @@ impl LookWindow {
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
         }
-        rf_win::sta::run(move |owner| {
+        rf_win::sta::run_drag(move |owner| {
             if let Err(e) = rf_win::dnd::drag_out(owner, ui_thread, &items) {
                 log::warn!("look drag: {e:#}");
             }
@@ -442,14 +502,15 @@ impl LookWindow {
             .active(|s| s.bg(p.pressed))
             // The button lies on the bar's drag area, which is a caption to Windows. A press there that nobody stops goes to Windows'
             // own caption handling, which waits to see whether the window is being dragged and swallows the release: the click never
-            // came (the user: "üstte tut seçeneği kapatılmıyor"). Stopped here, the press is the button's alone and the release
+            // came (the always-on-top button could not be switched off). Stopped here, the press is the button's alone and the release
             // arrives; the rest of the bar still drags the window.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(Icon::new(icon).size(px(16.)))
             .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
     }
 
-    fn render_bar(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `width`: the window's width (logical px), which the bar's own content must stay within.
+    fn render_bar(&mut self, p: &Palette, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let show_reload = cx.global::<LookSettings>().look_show_reload;
         let run_tip: SharedString = if self.is_executable() { t!("Çalıştır").into() } else { t!("Aç").into() };
         let overlay = self.overlay_titlebar;
@@ -464,6 +525,13 @@ impl LookWindow {
             .child(self.button("look-top", L::Layers, t!("Üstte tut").into(), self.topmost, p).on_click(cx.listener(|v, _, _, cx| {
                 let on = !v.topmost;
                 v.set_topmost(on, cx);
+                // remembered for the next preview too: the choice is made here, not only in Settings
+                if cx.try_global::<super::config::LookSettings>().is_some_and(|s| s.look_topmost != on) {
+                    cx.update_global::<super::config::LookSettings, _>(|s, _| {
+                        s.look_topmost = on;
+                        s.save();
+                    });
+                }
             })))
             .child(self.button("look-share", L::Share, t!("Paylaş").into(), false, p).on_click(cx.listener(|v, _, window, cx| v.share(window, cx))))
             .child(
@@ -496,16 +564,23 @@ impl LookWindow {
                     .gap_2()
                     .items_center()
                     .justify_between()
+                    // a long name gives way: it is cut with "…", and the buttons and the window's own controls keep their place. The
+                    // toolkit's bar row does not shrink below what is in it, so this row is held to the room left of the controls (the
+                    // bar's 12 px of padding and three 34 px controls)
+                    .max_w(px((width - 12.0 - 3.0 * 34.0 - 4.0).max(120.0)))
+                    .overflow_hidden()
                     .child(
                         h_flex()
+                            .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .gap_2()
                             .items_center()
                             .text_xs()
-                            .when(self.busy, |d| d.child(Icon::new(L::LoaderCircle).size(px(14.))))
-                            .child(div().min_w_0().truncate().child(self.title.clone())),
+                            .when(self.busy, |d| d.child(Icon::new(L::LoaderCircle).size(px(14.)).flex_shrink_0()))
+                            .child(div().flex_1().min_w_0().truncate().child(self.title.clone())),
                     )
-                    .child(buttons),
+                    .child(buttons.flex_shrink_0()),
             )
     }
 
@@ -565,8 +640,10 @@ impl LookWindow {
             .id("look-content")
             .size_full()
             // dosyayı pencereden sürükleyip bırakma (Explorer'a, masaüstüne…)
-            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, _| {
-                v.drag_from = (v.drag_by_body && ev.click_count == 1).then_some(ev.position);
+            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, window, cx| {
+                // a press on text that can be selected (Markdown, an e-mail) selects it: the drag is not the file's
+                let on_text = gpui_kit::base::TextSelection::is_selectable_at(ev.position, window, cx);
+                v.drag_from = (v.drag_by_body && ev.click_count == 1 && !on_text).then_some(ev.position);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, _| v.drag_from = None))
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, _| {
@@ -604,16 +681,22 @@ impl Render for LookWindow {
         } else {
             content
         };
-        let bar = show_bar.then(|| self.render_bar(&p, cx).into_any_element());
+        let width = f32::from(window.viewport_size().width);
+        let bar = show_bar.then(|| self.render_bar(&p, width, cx).into_any_element());
         let more = self.more_open.then(|| self.render_more(&p, cx).into_any_element());
         div()
             .id("look-root")
+            // a press in the preview while Space is held: letting Space go does not close it (issue 404)
+            .capture_any_mouse_down(|_, _, _| rf_win::look::hook::pointer_in_preview())
             .relative()
             .size_full()
             .track_focus(&self.focus)
             .text_color(p.text)
             .when(!overlay, |d| d.bg(p.window_bg))
             .when_some(cx.global::<LookSettings>().look_backdrop_color, |d, c| d.bg(rgb(c)))
+            // where the window's text selection lives: without it, text the toolkit draws as selectable cannot be selected (the
+            // file manager's windows have it from the toolkit's Root, which this window does not use)
+            .child(gpui_kit::base::TextSelectionLayer)
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, window, cx| v.pointer_moved(ev.position, window, cx)))
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
                 let k = ev.keystroke.key.as_str();
@@ -621,6 +704,17 @@ impl Render for LookWindow {
                 if m.control || m.alt || m.shift || m.platform {
                     if v.viewer.on_key(k, m, window, cx) {
                         cx.notify();
+                    } else if k == "c" && m.control && !m.alt && !m.shift && !m.platform {
+                        // Ctrl+C copies what is selected in the text the toolkit draws (Markdown, an e-mail); the toolkit's own Ctrl+C
+                        // works only while that text has the keyboard focus, which this window's own focus can take back (when it comes to the
+                        // front, for one)
+                        use gpui_kit::base::TextSelection;
+                        if TextSelection::has_selection(window, cx) {
+                            let text = TextSelection::selected_text(window, cx);
+                            if !text.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            }
+                        }
                     }
                     return;
                 }
@@ -651,7 +745,7 @@ impl Render for LookWindow {
                     // A press on the bar is not also a press on the content under it (the pin button paused the video). The bar takes
                     // the mouse by OCCLUDING the content, not by stopping the press: a press on the bar's drag area reaches Windows as
                     // a press on a caption only when nobody stopped it (the toolkit answers the message itself otherwise), and with
-                    // the press stopped the window of a picture or a video could not be moved by its bar (the user's report).
+                    // the press stopped the window of a picture or a video could not be moved by its bar.
                     // (When the bar comes and goes is `pointer_moved` and `watch_bar`.)
                     d.child(div().absolute().inset_0().child(content)).when_some(bar, |d, bar| d.child(div().absolute().top_0().left_0().right_0().occlude().child(bar)))
                 } else {

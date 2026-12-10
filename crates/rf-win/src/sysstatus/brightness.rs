@@ -2,13 +2,12 @@
 //! display that does not answer is not in the panel; the others are. ([`open`] is the one display this module began with, kept for
 //! the probe and the tests.)
 //!
-//! WHICH DISPLAYS ANSWER (the user asked, 2026-11-15: "monitör parlaklığı ayarı sadece benim monitördemi çoğu genel monitörde mi
-//! çalışır?"). DDC/CI is a standard nearly every desktop monitor of the last fifteen years has, over DisplayPort, HDMI and DVI. It
+//! WHICH DISPLAYS ANSWER. DDC/CI is a standard nearly every desktop monitor of the last fifteen years has, over DisplayPort, HDMI and DVI. It
 //! is not there when the monitor's own menu has "DDC/CI" switched off, behind some KVM switches, docks and cheap adapters that do
 //! not pass it on, on most televisions, and on a LAPTOP'S OWN PANEL, which has no such channel at all. A laptop's panel is asked
 //! the way Windows' own brightness slider asks it instead: the display driver's backlight requests on the device `\\.\LCD`
 //! ([`Lcd`]). It is the first in the list when it answers. That path is written from the documented requests and has never been
-//! run on a laptop (the development PC is a desktop, where the device does not answer and nothing is listed for it).
+//! run on a laptop (on a desktop the device does not answer and nothing is listed for it).
 //!
 //! Brightness of the primary monitor through DDC/CI (`dxva2`: `GetMonitorBrightness` / `SetMonitorBrightness`). It is the one
 //! documented way for a desktop monitor; it needs no administrator rights. A laptop's own panel does not answer DDC/CI (it is driven
@@ -26,6 +25,7 @@ use std::sync::mpsc::{Receiver, channel};
 
 use windows::Win32::Devices::Display::{DISPLAY_BRIGHTNESS, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS};
 use windows::Win32::Devices::Display::{DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR, GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness};
+use windows::Win32::Devices::Display::{GetVCPFeatureAndVCPFeatureReply, SetVCPFeature};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, LPARAM, POINT, RECT};
 use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows::Win32::System::IO::DeviceIoControl;
@@ -301,9 +301,26 @@ fn reading_of(open: impl Fn() -> Option<Monitors>) -> (Option<Monitors>, Brightn
 }
 
 /// The physical monitors behind a display, released when dropped.
+///
+/// HOW A MONITOR IS ASKED (issue 154: a Samsung Odyssey G5 restarted itself a few seconds after the slider moved, and its brightness
+/// did not change). The monitor is asked for its luminance control (VCP code 0x10) directly, one short transfer each way, as
+/// Monitorian and Twinkle Tray do. Windows' "high-level" brightness calls are only the fallback: they first read the monitor's whole
+/// capabilities string, a long transfer some monitors' firmware does not survive when it comes again and again. Only the monitor that
+/// answered is written to, never faster than one transfer per [`WRITE_GAP`] (the DDC/CI standard asks a host to wait 50 ms after a
+/// write; some monitors need more).
 struct Monitors {
     all: Vec<PHYSICAL_MONITOR>,
+    /// The monitor that answered the reading, and how (`true`: the luminance control itself).
+    answered: std::cell::Cell<Option<(usize, bool)>>,
+    /// When the last write was sent.
+    last_write: std::cell::Cell<Option<std::time::Instant>>,
 }
+
+/// The shortest time between two writes to a monitor.
+const WRITE_GAP: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The luminance control of the DDC/CI command set.
+const VCP_LUMINANCE: u8 = 0x10;
 
 impl Monitors {
     fn primary() -> Option<Monitors> {
@@ -319,31 +336,49 @@ impl Monitors {
             }
             let mut all = vec![PHYSICAL_MONITOR::default(); n as usize];
             GetPhysicalMonitorsFromHMONITOR(hmon, &mut all).ok()?;
-            Some(Monitors { all })
+            Some(Monitors { all, answered: Default::default(), last_write: Default::default() })
         }
     }
 
-    /// The first monitor that answers. (`GetMonitorCapabilities` is not asked: it fails on monitors whose brightness works.)
+    /// The first monitor that answers: its luminance control, else Windows' high-level call. (`GetMonitorCapabilities` is not asked:
+    /// it fails on monitors whose brightness works.)
     fn read(&self) -> Option<BrightnessSnapshot> {
-        for m in &self.all {
+        for (i, m) in self.all.iter().enumerate() {
+            let handle = m.hPhysicalMonitor;
+            let (mut cur, mut max) = (0u32, 0u32);
+            // (a nonzero return is success)
+            if unsafe { GetVCPFeatureAndVCPFeatureReply(handle, VCP_LUMINANCE, None, &mut cur, Some(&mut max)) } != 0 && max > 0 {
+                self.answered.set(Some((i, true)));
+                return Some(BrightnessSnapshot { available: true, min: 0, value: cur.min(max), max });
+            }
+        }
+        for (i, m) in self.all.iter().enumerate() {
             let handle = m.hPhysicalMonitor;
             let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
-            // (a nonzero return is success)
             if unsafe { GetMonitorBrightness(handle, &mut min, &mut cur, &mut max) } != 0 && max > min {
+                self.answered.set(Some((i, false)));
                 return Some(BrightnessSnapshot { available: true, min, value: cur, max });
             }
         }
         None
     }
 
-    /// Sets every monitor that answered (there is normally one).
+    /// Sets the monitor that answered the reading, the way it answered, after the gap since the last write.
     fn write(&self, value: u32) {
-        for m in &self.all {
-            let handle = m.hPhysicalMonitor;
-            unsafe {
+        let Some((i, direct)) = self.answered.get() else { return };
+        let Some(m) = self.all.get(i) else { return };
+        if let Some(wait) = self.last_write.get().and_then(|t| WRITE_GAP.checked_sub(t.elapsed())) {
+            std::thread::sleep(wait);
+        }
+        let handle = m.hPhysicalMonitor;
+        unsafe {
+            if direct {
+                let _ = SetVCPFeature(handle, VCP_LUMINANCE, value);
+            } else {
                 let _ = SetMonitorBrightness(handle, value);
             }
         }
+        self.last_write.set(Some(std::time::Instant::now()));
     }
 }
 

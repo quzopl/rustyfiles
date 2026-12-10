@@ -27,6 +27,10 @@ impl Probe {
     }
 
     pub fn read(path: &Path) -> Probe {
+        // a file being downloaded, played from HyperDownload's local stream (`crate::look::stream`)
+        if let Some((url, name)) = crate::look::stream::parse(path) {
+            return Probe { path: path.to_path_buf(), ext: Probe::ext_of(Path::new(&name)), head: rf_player::stream_head(&url, HEAD_LEN), is_dir: false, exists: true };
+        }
         let virtual_item = path.to_string_lossy().starts_with("::");
         let meta = if virtual_item { None } else { std::fs::metadata(path).ok() };
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
@@ -174,6 +178,11 @@ mod tests {
         assert_eq!(pick(&probe("setup.exe", b"MZ\x90\0\x03\0\0\0")).name(), "info");
         assert_eq!(pick(&probe("notlar.unknownext", b"metin")).name(), "text");
         assert_eq!(pick(&probe("klip.mp4", b"\0\0\0\x18ftypmp42")).name(), "video");
+        // more table and Markdown extensions, notebooks, font collections
+        assert_eq!(pick(&probe("veri.psv", b"a|b\n1|2\n")).name(), "csv");
+        assert_eq!(pick(&probe("analiz.qmd", b"# Title\n")).name(), "markdown");
+        assert_eq!(pick(&probe("defter.ipynb", b"{\"cells\": []}")).name(), "markdown");
+        assert_eq!(pick(&probe("yazi.otc", b"ttcf\0\x02\0\0")).name(), "font");
         assert_eq!(pick(&probe("rapor.pdf", b"%PDF-1.7\n")).name(), "pdf");
         // a PDF with the wrong extension is still a PDF
         assert_eq!(pick(&probe("rapor.dat", b"%PDF-1.4\n")).name(), "pdf");

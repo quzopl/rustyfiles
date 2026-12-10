@@ -13,11 +13,76 @@ extension AppSettings {
         NotificationCenter.default.post(name: .rfSettingsChanged, object: nil, userInfo: ["key": key])
     }
 
+    static let defaultPackageExtensions = ["app", "appex", "bundle", "framework", "plugin", "prefpane", "kext", "xcodeproj", "xcworkspace", "playground", "photoslibrary", "rtfd"]
+
+    static var packageExtensions: [String] {
+        d.stringArray(forKey: "packageExtensions") ?? defaultPackageExtensions
+    }
+
+    private(set) static var packageExtensionSet = Set(packageExtensions)
+
+    private static func savePackageExtensions(_ entries: [String]?) {
+        // Refresh before posting the settings notification so redraws see the new list.
+        packageExtensionSet = Set(entries ?? defaultPackageExtensions)
+        store(entries, "packageExtensions")
+    }
+
+    static func normalizedPackageExtension(_ input: String) -> String? {
+        var value = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if value.hasPrefix(".") { value.removeFirst() }
+        return value.range(of: #"\A[a-z0-9][a-z0-9_+-]*\z"#, options: .regularExpression) == nil ? nil : value
+    }
+
+    static func editPackageExtension(_ old: String? = nil) {
+        let alert = NSAlert()
+        alert.messageText = old == nil ? String(localized: "Add Package Extension") : String(localized: "Edit Package Extension")
+        let hint = String(localized: "Enter one extension, such as .app or .xcodeproj.")
+        alert.informativeText = hint
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.stringValue = old.map { "." + $0 } ?? ""
+        field.placeholderString = ".xcodeproj"
+        field.setAccessibilityLabel(String(localized: "Package Folder Extensions"))
+        alert.accessoryView = field
+        alert.addButton(withTitle: old == nil ? String(localized: "Add") : String(localized: "Save"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        while true {
+            alert.window.initialFirstResponder = field
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard let value = normalizedPackageExtension(field.stringValue) else {
+                alert.informativeText = hint
+                continue
+            }
+            var entries = packageExtensions
+            if value == old { return }
+            guard !entries.contains(value) else {
+                alert.informativeText = String(localized: "This extension is already in the list. Enter a different one.")
+                continue
+            }
+            if let old, let index = entries.firstIndex(of: old) { entries[index] = value }
+            else { entries.append(value) }
+            savePackageExtensions(entries)
+            return
+        }
+    }
+
+    static func removePackageExtension(_ value: String) {
+        savePackageExtensions(packageExtensions.filter { $0 != value })
+    }
+
+    static func resetPackageExtensions() { savePackageExtensions(nil) }
+
     /// The code editor "Open in editor" uses: "" finds one (VS Code, Cursor, Zed, Sublime Text,
     /// Nova, BBEdit, Xcode), else an app's path.
     static var editorApp: String {
         get { d.string(forKey: "editorApp") ?? "" }
         set { store(newValue.isEmpty ? nil : newValue, "editorApp") }
+    }
+
+    /// The terminal "Open in Terminal" uses (#224 on Windows): a bundle id or an app's path;
+    /// "" is macOS's Terminal.
+    static var terminalApp: String {
+        get { d.string(forKey: "terminalApp") ?? "" }
+        set { store(newValue.isEmpty ? nil : newValue, "terminalApp") }
     }
 
     /// When the menus offer "Open in editor": "git" (inside a Git repository), "always", "never".
@@ -39,6 +104,37 @@ extension AppSettings {
         get { d.string(forKey: "progressPlace") ?? "status" }
         set { store(newValue, "progressPlace") }
     }
+
+    /// Finished operations leave the Status Center this many hours after they ended; 0: never
+    /// (Windows' status_clear_hours, discussion 700).
+    static var statusClearHours: Int {
+        get { d.object(forKey: "statusClearHours") as? Int ?? 0 }
+        set { store(newValue, "statusClearHours") }
+    }
+
+    /// What a drop without ⌥ or ⌘ does: "auto" (move on the same disk, copy to another, as
+    /// Finder), "move", "copy", or "ask" (a menu, as a right-button drop gives). Windows' plain_drag.
+    static var plainDrag: String {
+        get { d.string(forKey: "plainDrag") ?? "auto" }
+        set { store(newValue, "plainDrag") }
+    }
+
+    /// Dragging with the right button (or a two-finger press) and letting go shows Move here /
+    /// Copy here / Make alias here, as on Windows.
+    static var rightDrag: Bool {
+        get { d.object(forKey: "rightDrag") as? Bool ?? true }
+        set { store(newValue, "rightDrag") }
+    }
+
+    /// The git program the Git bar runs (Windows' git_path): /usr/bin/git unless another is chosen.
+    nonisolated static var gitProgram: String {
+        get {
+            let v = UserDefaults.standard.string(forKey: "gitProgram") ?? ""
+            return !v.isEmpty && FileManager.default.isExecutableFile(atPath: v) ? v : "/usr/bin/git"
+        }
+    }
+
+    static func setGitProgram(_ path: String) { store(path, "gitProgram") }
 
     /// Check copies: "off", "fast" (size and date), "full" (content).
     static var verifyCopies: String {
@@ -89,13 +185,7 @@ enum Editors {
         case "always": return true
         case "never": return false
         default:
-            var d = dir
-            while true {
-                if FileManager.default.fileExists(atPath: d.appendingPathComponent(".git").path) { return true }
-                let up = d.deletingLastPathComponent()
-                if up.path == d.path { return false }
-                d = up
-            }
+            return GitRepo.repoRoot(dir) != nil
         }
     }
 
@@ -218,7 +308,8 @@ extension FileOps {
 
 extension SettingsContent {
     static func devRows() -> [SettingsRow] {
-        [
+        let extensions = AppSettings.packageExtensions
+        return [
             .card(
                 title: String(localized: "Code editor"),
                 detail: AppSettings.editorApp.isEmpty
@@ -234,10 +325,45 @@ extension SettingsContent {
                     (String(localized: "Automatic"), { AppSettings.editorApp = "" }),
                 ])),
             .card(
+                title: String(localized: "Terminal"), detail: String(localized: "What “Open in Terminal” opens the folder in."), icon: "square-terminal",
+                control: .choice(
+                    options: Terminals.options(), get: { AppSettings.terminalApp }, set: { AppSettings.terminalApp = $0 })),
+            .card(
+                title: String(localized: "Another terminal"), detail: nil, icon: nil,
+                control: .buttons([
+                    (String(localized: "Choose…"), {
+                        let panel = NSOpenPanel()
+                        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+                        panel.allowedContentTypes = [.application]
+                        if panel.runModal() == .OK, let u = panel.url { AppSettings.terminalApp = u.path }
+                    }),
+                ])),
+            .card(
+                title: String(localized: "Git program"), detail: AppSettings.gitProgram, icon: "git-branch",
+                control: .buttons([
+                    (String(localized: "Choose…"), {
+                        let panel = NSOpenPanel()
+                        panel.directoryURL = URL(fileURLWithPath: "/opt/homebrew/bin")
+                        panel.message = String(localized: "Choose the git program to use (for example one from Homebrew).")
+                        if panel.runModal() == .OK, let u = panel.url { AppSettings.setGitProgram(u.path) }
+                    }),
+                    (String(localized: "Default"), { AppSettings.setGitProgram("") }),
+                ])),
+            .card(
                 title: String(localized: "“Open in editor” in the menus"), detail: nil, icon: "square-code",
                 control: .choice(
                     options: [("git", String(localized: "In Git repositories")), ("always", String(localized: "Always")), ("never", String(localized: "Never"))],
                     get: { AppSettings.editorMenu }, set: { AppSettings.editorMenu = $0 })),
+            .table(
+                title: String(localized: "Package Folder Extensions"),
+                detail: String(localized: "Add extensions to the package types macOS already recognizes. To browse inside a package, choose Show Package Contents."),
+                icon: "folder-open",
+                entries: extensions.map { ("." + $0, nil, nil) },
+                empty: String(localized: "No extra extensions. macOS package types are still recognized."),
+                rowActions: [(String(localized: "Edit…"), { AppSettings.editPackageExtension(extensions[$0]) }),
+                             (String(localized: "Remove"), { AppSettings.removePackageExtension(extensions[$0]) })],
+                buttons: [(String(localized: "Add…"), { AppSettings.editPackageExtension() }),
+                          (String(localized: "Restore defaults"), { AppSettings.resetPackageExtensions() })]),
         ]
     }
 
@@ -259,13 +385,25 @@ extension SettingsContent {
                 control: .toggle(get: { AppSettings.keepRunning }, set: { AppSettings.keepRunning = $0 })),
             .card(
                 title: String(localized: "Default file manager"),
-                detail: DefaultFileManager.isDefault
+                detail: !DefaultFileManager.isDefault
+                    ? String(localized: "Make other apps’ “Show in Finder” and the folders they open come to rustyfiles. The Dock, the desktop and Open / Save panels stay Finder’s.")
+                    : DefaultFileManager.opensFolders
                     ? String(localized: "rustyfiles opens the folders other apps show (“Show in Finder”) and open. The Dock, the desktop and Open / Save panels stay Finder’s.")
-                    : String(localized: "Make other apps’ “Show in Finder” and the folders they open come to rustyfiles. The Dock, the desktop and Open / Save panels stay Finder’s."),
+                    : String(localized: "rustyfiles opens what other apps show (“Show in Finder”). The folders they open stay with Finder: macOS would not hand them over. The Dock, the desktop and Open / Save panels stay Finder’s."),
                 icon: "folder-open",
                 control: .buttons(DefaultFileManager.isDefault
                     ? [(String(localized: "Give it back to Finder"), { DefaultFileManager.giveBack() })]
                     : [(String(localized: "Make rustyfiles the default"), { DefaultFileManager.claim() })])),
+            .card(
+                title: String(localized: "Shortcut that opens rustyfiles from any app"),
+                detail: String(localized: "Like Win+E on Windows: a new window at Home, whatever app is in front."), icon: "keyboard",
+                control: .choice(
+                    options: [("", String(localized: "None"))] + GlobalHotKey.choices.map { ($0.id, $0.title) },
+                    get: { AppSettings.globalHotKey }, set: { AppSettings.globalHotKey = $0 })),
+            .card(
+                title: String(localized: "Open disks when they're connected"),
+                detail: String(localized: "A USB stick, a card or a disk image opens in a tab, as Finder does."), icon: "hard-drive",
+                control: .toggle(get: { AppSettings.openMountedDisks }, set: { AppSettings.openMountedDisks = $0 })),
             .card(
                 title: String(localized: "Open archives with rustyfiles"),
                 detail: String(localized: "ZIP, 7z and RAR files opened from Finder or other apps open here, like folders."), icon: "archive",
@@ -276,6 +414,22 @@ extension SettingsContent {
                 control: .choice(
                     options: [("status", String(localized: "In the status bar")), ("card", String(localized: "On a floating card")), ("center", String(localized: "Only in the Status Center"))],
                     get: { AppSettings.progressPlace }, set: { AppSettings.progressPlace = $0 })),
+            .card(
+                title: String(localized: "Dragging and dropping"),
+                detail: String(localized: "What a drop does without ⌥ (copy) or ⌘ (move)."), icon: "move",
+                control: .choice(
+                    options: [("auto", String(localized: "Move on the same disk, copy to another")), ("move", String(localized: "Always move")), ("copy", String(localized: "Always copy")), ("ask", String(localized: "Ask with a menu"))],
+                    get: { AppSettings.plainDrag }, set: { AppSettings.plainDrag = $0 })),
+            .card(
+                title: String(localized: "Drag with the right button"),
+                detail: String(localized: "Letting go asks: move here, copy here or make an alias here."), icon: "mouse-pointer-click",
+                control: .toggle(get: { AppSettings.rightDrag }, set: { AppSettings.rightDrag = $0 })),
+            .card(
+                title: String(localized: "Clear finished operations"),
+                detail: String(localized: "Finished operations leave the Status Center by themselves after this long."), icon: "eraser",
+                control: .choice(
+                    options: [("0", String(localized: "Never")), ("1", String(localized: "After 1 hour")), ("24", String(localized: "After 1 day")), ("168", String(localized: "After 1 week"))],
+                    get: { String(AppSettings.statusClearHours) }, set: { AppSettings.statusClearHours = Int($0) ?? 0 })),
             .card(
                 title: String(localized: "Notify when long operations finish"),
                 detail: String(localized: "Copies, moves and archives that took more than 10 seconds while rustyfiles was in the background."), icon: "bell",
@@ -298,6 +452,11 @@ extension SettingsContent {
             .card(
                 title: String(localized: "Performance in the status bar"), detail: String(localized: "How long the folder took to list."), icon: "activity",
                 control: .toggle(get: { AppSettings.performanceInfo }, set: { AppSettings.performanceInfo = $0 })),
+            .card(
+                title: String(localized: "Let scripts read the open folders"),
+                detail: String(localized: "\"RustyFiles --state\" prints the open windows, their tabs' folders and the selection as JSON. Only programs of this Mac user can read it, and nothing can be changed through it."),
+                icon: "square-terminal",
+                control: .toggle(get: { AppSettings.scriptState }, set: { AppSettings.scriptState = $0 })),
             .section(String(localized: "Settings and files")),
             .card(
                 title: String(localized: "Settings file"), detail: nil, icon: "file-cog",
@@ -314,7 +473,9 @@ extension SettingsContent {
                     ThumbnailCache.shared.clear()
                     try? FileManager.default.removeItem(at: ArchiveStore.scratchFolder())
                 })])),
-        ]
+            // Developer tools live here now, as on Windows (cc774b1)
+            .section(String(localized: "Developer tools")),
+        ] + devRows()
     }
 }
 
@@ -339,8 +500,18 @@ enum ArchiveDefaults {
 enum DefaultFileManager {
     private static var id: String { Bundle.main.bundleIdentifier ?? "com.rustyfiles.mac" }
 
+    /// (Read from the global domain itself: `UserDefaults(suiteName: UserDefaults.globalDomain)`
+    /// is nil, so this was always false, the button never turned into "Give it back to Finder"
+    /// and a click seemed to do nothing.)
     static var isDefault: Bool {
-        UserDefaults(suiteName: UserDefaults.globalDomain)?.string(forKey: "NSFileViewer") == id
+        UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["NSFileViewer"] as? String == id
+    }
+
+    /// Whether the folders other apps open come here too. macOS can refuse to hand folders over
+    /// (macOS 27.3 refuses any new default app for folders, Finder included): then only
+    /// "Show in Finder" comes here, and the card must not say more.
+    static var opensFolders: Bool {
+        NSWorkspace.shared.urlForApplication(toOpen: .folder).flatMap { Bundle(url: $0)?.bundleIdentifier } == id
     }
 
     private static func defaults(_ args: [String]) {
@@ -355,6 +526,10 @@ enum DefaultFileManager {
 
     static func claim() {
         defaults(["write", "-g", "NSFileViewer", "-string", id])
+        // the file manager is always there: it starts at login and stays when its windows close
+        AppSettings.keepRunning = true
+        if SMAppService.mainApp.status != .enabled { try? SMAppService.mainApp.register() }
+        if UserDefaults.standard.object(forKey: "openMountedDisks") == nil { AppSettings.openMountedDisks = true }
         NSWorkspace.shared.setDefaultApplication(at: Bundle.main.bundleURL, toOpen: .folder) { error in
             if let error { Log.write("default folder app: \(error.localizedDescription)") }
             DispatchQueue.main.async { MainActor.assumeIsolated { changed() } }

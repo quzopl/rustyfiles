@@ -215,6 +215,10 @@ thread_local! {
 
 /// Sets the UI language (resolving `System`) and the number-format words in rf-core.
 pub fn set(lang: Lang) {
+    // the shared crates' own texts (errors of file operations and archives) go through the same translations (issue 1225)
+    rf_core::tr::set_translator(t);
+    rf_win::tr::set_translator(t);
+    rf_archive::tr::set_translator(t);
     let l = lang.resolve();
     let code = match l {
         Lang::Tr | Lang::System => 0,
@@ -226,6 +230,35 @@ pub fn set(lang: Lang) {
     #[cfg(not(test))]
     ACTIVE.store(code, Ordering::Relaxed);
     rf_core::format::set_english(l != Lang::Tr);
+    rf_core::format::set_relative_words(relative_words);
+    // (the size names of the language, where it has its own: issue 283, "МБ instead of MB" in Russian)
+    rf_core::format::set_units(match l {
+        Lang::Other(_) => rf_core::format::units_for(l.code()),
+        _ => None,
+    });
+}
+
+/// The words of the relative times ("5 minutes ago") in the active language, for `rf-core` (which has no table of its own).
+///
+/// "Just now" is the Start panel's own text. The three counted ones are templates ("{n} min ago", "vor {n} Min.", "3 分钟前"),
+/// because the place of the number differs: Turkish puts it first ("5 dakika önce"), German and Chinese do not. A language
+/// that has not translated them falls back to English, as every other missing text does.
+fn relative_words(kind: rf_core::format::Relative) -> &'static str {
+    use rf_core::format::Relative;
+    match kind {
+        Relative::Now => t("Az önce"),
+        Relative::Minute => ago_template("@ago_minute", "{n} dakika önce", "{n} min ago"),
+        Relative::Hour => ago_template("@ago_hour", "{n} saat önce", "{n} h ago"),
+        Relative::Day => ago_template("@ago_day", "{n} gün önce", "{n} d ago"),
+    }
+}
+
+/// A relative time's template: the language's own ("@ago_minute"), else Turkish or English.
+fn ago_template(key: &str, tr: &'static str, en: &'static str) -> &'static str {
+    if is_tr() {
+        return tr;
+    }
+    template(key).unwrap_or(en)
 }
 
 /// The active (resolved) language.
@@ -264,6 +297,31 @@ fn table(i: u16) -> Option<&'static HashMap<u32, &'static str>> {
     }))
 }
 
+/// The English words of a text shown in the active language (a setting's name in Spanish: its English name), for a search that
+/// finds things by the names people read in English issues, notes and changelogs (issue 381). `None` for English itself and for a
+/// text no table has. A table per language from shown text to English, made once.
+pub fn english_of(shown: &str) -> Option<&'static str> {
+    static MAPS: LazyLock<parking_lot::Mutex<HashMap<u16, &'static HashMap<&'static str, &'static str>>>> =
+        LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+    let (lang, i) = match active() {
+        Lang::En => return None,
+        Lang::Tr | Lang::System => (u16::MAX, None),
+        Lang::Other(i) => (i, Some(i)),
+    };
+    let map = *MAPS.lock().entry(lang).or_insert_with(|| {
+        let mut m: HashMap<&'static str, &'static str> = HashMap::with_capacity(EN.len());
+        for (&tr, &en) in EN.iter() {
+            let local = match i {
+                None => tr,
+                Some(i) => table(i).and_then(|t| t.get(&key_id(tr)).copied()).unwrap_or(en),
+            };
+            m.entry(local).or_insert(en);
+        }
+        Box::leak(Box::new(m))
+    });
+    map.get(shown).copied().filter(|en| *en != shown)
+}
+
 /// The id of a key: FNV-1a 32 over its UTF-8 bytes (same as the tools in scripts/).
 pub fn key_id(key: &str) -> u32 {
     key.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
@@ -289,6 +347,22 @@ pub fn t(tr: &'static str) -> &'static str {
             log::debug!("i18n: missing text for {tr:?}");
             tr
         }
+    }
+}
+
+/// [`t`] for a tooltip with its key at the end ("Geri al  (Ctrl+Z)"): a language that has no entry for the whole text gets the
+/// words translated on their own and the key as it is, instead of the Turkish text (issue 415: Undo and Redo's buttons said
+/// "Geri al" in Polish).
+pub fn t_tip(tr: &'static str) -> String {
+    if is_tr() {
+        return tr.to_string();
+    }
+    if let Some(s) = lookup(tr) {
+        return s.to_string();
+    }
+    match tr.split_once("  (") {
+        Some((words, key)) => format!("{}  ({key}", t(words)),
+        None => t(tr).to_string(),
     }
 }
 
@@ -323,9 +397,12 @@ pub fn td(s: &str) -> String {
     if let Some((head, code)) = coded(s) {
         return format!("{} ({} {code})", lookup(head).unwrap_or(head), lookup("kod").unwrap_or("code"));
     }
-    if let Some((head, rest)) = s.split_once(": ") {
-        if let Some(t) = lookup(head) {
-            return format!("{t}: {rest}");
+    // "<what>: <why>", each part on its own: an FTP error is "InternetConnect: zaman aşımı", whose first part is a name and whose
+    // second is listed (issue 376: the reason stayed Turkish in the English interface)
+    if s.contains(": ") {
+        let parts: Vec<&str> = s.split(": ").collect();
+        if parts.iter().any(|p| lookup(p).is_some()) {
+            return parts.iter().map(|p| lookup(p).unwrap_or(p)).collect::<Vec<_>>().join(": ");
         }
     }
     s.to_string()
@@ -438,6 +515,10 @@ mod tests {
         assert_eq!(td("Klasör bulunamadı: C:/x"), "Folder not found: C:/x");
         // a text with a system code after it is translated around its number
         assert_eq!(td("Listeleme hatası (kod 87)"), "Listing error (code 87)");
+        // issue 376: every part of "<step>: <reason>" (FTP's errors), a name that is not listed kept as it is
+        assert_eq!(td("FTP bağlantısı: zaman aşımı"), "FTP connection: timed out");
+        assert_eq!(td("InternetConnect: zaman aşımı"), "InternetConnect: timed out");
+        assert_eq!(td("FTP listeleme: bağlantı kesildi"), "FTP listing: the connection was lost");
         assert_eq!(td("Listeleme hatası (kod -5)"), "Listing error (code -5)");
         assert_eq!(td("bilinmeyen bir metin (kod 3)"), "bilinmeyen bir metin (code 3)", "a text nobody listed keeps its words");
         assert_eq!(td("rapor (kod yok).txt"), "rapor (kod yok).txt", "a file's name that only looks like it is left alone");
@@ -446,15 +527,57 @@ mod tests {
         assert_eq!(coded("Listeleme hatası (kod )"), None);
         assert_eq!(td("kullanıcı dosyası.txt"), "kullanıcı dosyası.txt");
         assert_eq!(rf_core::format::size(1536), "1.50 KB");
+        // the relative times of the file list follow the UI language, not just "Turkish or not"
+        assert_eq!(relative_words(rf_core::format::Relative::Now), "Just now");
+        assert_eq!(
+            relative_words(rf_core::format::Relative::Minute),
+            "{n} min ago"
+        );
+        assert_eq!(relative_words(rf_core::format::Relative::Day), "{n} d ago");
         // every locale file: readable, and a missing text falls back to English
         for i in 0..LOCALES.len() as u16 {
             set(Lang::Other(i));
             assert!(!table(i).unwrap().is_empty(), "{} is empty or unreadable", LOCALES[i as usize].0);
             assert!(!t("Yeni klasör").is_empty());
             assert!(items(5).contains('5'));
+            // issue 381: a shown name leads to its English one (the settings search)
+            let shown = t("Yeni klasör");
+            assert!(shown == "New folder" || english_of(shown) == Some("New folder"), "{}: {shown}", LOCALES[i as usize].0);
+            // every locale has the three counted relative times, and the number is in them
+            for kind in [
+                rf_core::format::Relative::Minute,
+                rf_core::format::Relative::Hour,
+                rf_core::format::Relative::Day,
+            ] {
+                let words = relative_words(kind);
+                assert!(
+                    words.contains("{n}"),
+                    "{}: {words:?} has no number",
+                    LOCALES[i as usize].0
+                );
+            }
+        }
+        if let Some(i) = LOCALES.iter().position(|l| l.0 == "zh-Hans") {
+            set(Lang::Other(i as u16));
+            assert_eq!(
+                relative_words(rf_core::format::Relative::Minute),
+                "{n} 分钟前"
+            );
+            assert_eq!(
+                relative_words(rf_core::format::Relative::Hour),
+                "{n} 小时前"
+            );
+            assert_eq!(relative_words(rf_core::format::Relative::Day), "{n} 天前");
         }
         set(Lang::Tr);
         assert_eq!(td("Listeleme hatası (kod 87)"), "Listeleme hatası (kod 87)", "Turkish is the text itself");
+        assert_eq!(english_of("Yeni klasör"), Some("New folder"));
+        assert_eq!(english_of("bambaşka bir metin"), None);
         assert_eq!(rf_core::format::size(1536), "1,50 KB");
+        assert_eq!(relative_words(rf_core::format::Relative::Now), "Az önce");
+        assert_eq!(
+            relative_words(rf_core::format::Relative::Minute),
+            "{n} dakika önce"
+        );
     }
 }

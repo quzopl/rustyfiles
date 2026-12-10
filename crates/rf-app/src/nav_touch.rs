@@ -349,7 +349,7 @@ mod tests {
             ("folder_view", folder_view, "fn render_home(&mut self"),
             ("workspace", workspace, "    fn navigate(&mut self, loc: Location"),
             ("workspace", workspace, "fn render_breadcrumb(&mut self"),
-            ("workspace", workspace, "fn breadcrumbs(path: &Path)"),
+            ("workspace", workspace, "fn breadcrumbs(path: &Path, real: bool)"),
             ("workspace", workspace, "fn update_jump_list(places"),
         ];
         for (file, src, head) in heads {
@@ -358,7 +358,7 @@ mod tests {
             assert!(bad.is_empty(), "{file}: `{}` asks the disk on the UI thread with {bad:?}", head.trim());
         }
         // the sidebar's item is a multi-line signature
-        let item = body_of(workspace, "    fn sidebar_item(\n");
+        let item = body_of(workspace, "    fn sidebar_item_with_shell_icon(\n");
         assert!(offenders(&item).is_empty(), "workspace: sidebar_item asks the disk on the UI thread with {:?}", offenders(&item));
     }
 }

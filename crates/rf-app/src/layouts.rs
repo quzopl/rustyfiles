@@ -29,6 +29,8 @@ pub struct FolderLayout {
     pub grid_size: u8,
     /// 0 none, 1 name, 2 type, 3 modified, 4 size
     pub group: u8,
+    /// The keys after `sort` when the list is sorted by several columns (Shift+click on headers).
+    pub then: rf_core::SortThen,
 }
 
 /// The shape in the file. `sort` is always a key every build knows; `sort_x` names a newer one.
@@ -47,6 +49,10 @@ struct FolderLayoutFile {
     #[serde(default = "default_grid")]
     grid_size: u8,
     group: u8,
+    /// The keys after `sort` (Details sorted by several columns). An older build does not know
+    /// the field and sorts by the first key alone; a file without it reads as no further keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    then: Vec<(rf_core::SortKey, rf_core::SortDir)>,
 }
 
 impl From<FolderLayout> for FolderLayoutFile {
@@ -62,15 +68,18 @@ impl From<FolderLayout> for FolderLayoutFile {
             row_size: l.row_size,
             grid_size: l.grid_size,
             group: l.group,
+            then: l.then.to_list(),
         }
     }
 }
 
 impl From<FolderLayoutFile> for FolderLayout {
     fn from(f: FolderLayoutFile) -> Self {
+        let sort = rf_core::SortKey::from_stored(f.sort, f.sort_x.as_deref());
         FolderLayout {
             view: f.view,
-            sort: rf_core::SortKey::from_stored(f.sort, f.sort_x.as_deref()),
+            sort,
+            then: rf_core::SortThen::from_list(sort, &f.then),
             desc: f.desc,
             dirs_first: f.dirs_first,
             files_first: f.files_first,
@@ -164,6 +173,82 @@ pub fn set(path: &Path, layout: FolderLayout, cx: &mut App) {
     .detach();
 }
 
+// ------------------------------------------------------------------ a folder's own Details columns
+
+/// The Details columns a folder was given in it (Settings › Layout › "Use the same layout and sorting in all folders" off; issue 755:
+/// "it doesn't matter whether I turn it ON or OFF, the layout still applies to all folders": the columns were one set for every
+/// folder). In a file of their own, `folder-columns.json`, so `layouts.json` stays as older builds read it. A folder without an entry
+/// shows the columns of Settings.
+#[derive(Default)]
+struct FolderColumns {
+    map: HashMap<String, crate::settings::ColumnPrefs>,
+    loaded: bool,
+    dirty_gen: u64,
+}
+impl Global for FolderColumns {}
+
+fn columns_file() -> Option<std::path::PathBuf> {
+    crate::settings::app_dir().map(|d| d.join("folder-columns.json"))
+}
+
+fn columns_store(cx: &mut App) -> &mut FolderColumns {
+    if !cx.has_global::<FolderColumns>() {
+        cx.set_global(FolderColumns::default());
+    }
+    let c = cx.global_mut::<FolderColumns>();
+    if !c.loaded {
+        c.loaded = true;
+        if let Some(text) = columns_file().and_then(|f| std::fs::read_to_string(f).ok()) {
+            c.map = serde_json::from_str(&text).unwrap_or_default();
+        }
+    }
+    c
+}
+
+/// The columns `path` was given in it, if any.
+pub fn columns(path: &Path, cx: &mut App) -> Option<crate::settings::ColumnPrefs> {
+    columns_store(cx).map.get(&key(path)).cloned()
+}
+
+/// Keeps `cols` as `path`'s own columns (written in the background, a burst of changes once).
+pub fn set_columns(path: &Path, cols: crate::settings::ColumnPrefs, cx: &mut App) {
+    let s = columns_store(cx);
+    if s.map.get(&key(path)) == Some(&cols) {
+        return;
+    }
+    if s.map.len() >= MAX {
+        let drop: Vec<String> = s.map.keys().take(MAX / 2).cloned().collect();
+        for k in drop {
+            s.map.remove(&k);
+        }
+    }
+    s.map.insert(key(path), cols);
+    s.dirty_gen += 1;
+    let gen_ = s.dirty_gen;
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(800)).await;
+        let _ = cx.update(|cx| {
+            let s = columns_store(cx);
+            if s.dirty_gen != gen_ {
+                return;
+            }
+            let Ok(text) = serde_json::to_string(&s.map) else { return };
+            if let Some(f) = columns_file() {
+                std::thread::spawn(move || {
+                    if let Some(d) = f.parent() {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    let tmp = f.with_extension("json.tmp");
+                    if std::fs::write(&tmp, text).is_ok() {
+                        let _ = std::fs::rename(&tmp, &f);
+                    }
+                });
+            }
+        });
+    })
+    .detach();
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -175,7 +260,7 @@ mod tests {
     use super::{FolderLayout, default_grid, default_row};
 
     fn layout(sort: SortKey) -> FolderLayout {
-        FolderLayout { view: 0, sort, desc: true, dirs_first: true, files_first: false, row_size: 1, grid_size: 2, group: 0 }
+        FolderLayout { view: 0, sort, desc: true, dirs_first: true, files_first: false, row_size: 1, grid_size: 2, group: 0, then: rf_core::SortThen::NONE }
     }
 
     /// What an older build's layout looked like: five sort keys, no `sort_x`, unknown fields ignored.
@@ -237,6 +322,26 @@ mod tests {
         assert_eq!(old["c:\\s"].sort, OldKey::Size);
         // and the file of an older key carries no new field at all
         assert!(!serde_json::to_string(&layout(SortKey::Size)).unwrap().contains("sort_x"));
+    }
+
+    #[test]
+    fn the_keys_after_the_first_are_kept_per_folder_and_an_old_file_has_none() {
+        use rf_core::{SortDir, SortThen};
+        let then = SortThen::from_list(SortKey::Name, &[(SortKey::Size, SortDir::Desc), (SortKey::Type, SortDir::Asc)]);
+        let with = FolderLayout { then, ..layout(SortKey::Name) };
+        let text = serde_json::to_string(&with).unwrap();
+        let back: FolderLayout = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.then.to_list(), vec![(SortKey::Size, SortDir::Desc), (SortKey::Type, SortDir::Asc)]);
+        // an older build ignores the field and sorts by the first key alone
+        let old: OldLayout = serde_json::from_str(&text).expect("an older build parses it");
+        assert_eq!(old.sort, OldKey::Name);
+        // no chain: nothing is written, and a file without the field reads as none
+        assert!(!serde_json::to_string(&layout(SortKey::Size)).unwrap().contains("then"));
+        let old_file = r#"{"view":0,"sort":"Size","desc":true,"dirs_first":true,"group":0}"#;
+        assert!(serde_json::from_str::<FolderLayout>(old_file).unwrap().then.is_empty());
+        // a key that cannot follow, or repeats the first, is dropped on reading
+        let odd = r#"{"view":0,"sort":"Size","desc":true,"dirs_first":true,"group":0,"then":[["Size","Asc"],["Tag","Asc"],["Name","Desc"]]}"#;
+        assert_eq!(serde_json::from_str::<FolderLayout>(odd).unwrap().then.to_list(), vec![(SortKey::Name, SortDir::Desc)]);
     }
 
     #[test]

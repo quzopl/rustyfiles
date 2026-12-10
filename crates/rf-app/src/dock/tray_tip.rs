@@ -93,7 +93,8 @@ pub fn update(anchor: Option<Anchor>, cx: &mut App) {
             let same = h.shown_for.as_ref() == Some(&a);
             host_g(cx).anchor = Some(a);
             if !same {
-                show_now(open, Instant::now(), cx);
+                // (after the caller's update: showing reads the right island, which may be the one being updated, issue 193)
+                cx.defer(move |cx| show_now(open, Instant::now(), cx));
             }
         }
         _ => dismiss(cx),
@@ -213,7 +214,7 @@ fn ensure_window(island_glass: &Rc<RefCell<IslandGlass>>, cx: &mut App) -> Optio
     let (scale, _, glass) = popup_win::anchor_basis(cx)?;
     let display = cx.primary_display().map(|d| d.id());
     let isl = island_glass.clone();
-    let initial = rules::size("");
+    let initial = rules::size(0.0, 1);
     let handle = popup_win::open_hidden(initial, display, glass, scale, on_window_close, move |_, _| TipView::new(isl), cx)?;
     let hwnd = handle
         .update(cx, |v, window, _| {
@@ -250,8 +251,14 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
         log::warn!("tray: cannot make the tip window");
         return;
     };
-    let size = rules::size(&anchor.text);
-    let rect = rules::rect((anchor.rect.left + anchor.rect.right) / 2, anchor.clear_top.min(anchor.rect.top), anchor.rect.bottom, size, scale, work);
+    // (measured in the tip window's own font, which is the one it is drawn in)
+    let size = handle.update(cx, |_, window, _| measure(&anchor.text, window)).unwrap_or((rules::MAX_TEXT_W, rules::MAX_LINES));
+    let size = rules::size(size.0, size.1);
+    let rect = if host::vertical(cx) && let Some(glass) = host::current_glass_rect_on(host::MonId::HOME, host::Kind::Right, cx).filter(|g| g.covers(&anchor.rect)) {
+        rf_win::dock::preview::beside_icon((anchor.rect.top + anchor.rect.bottom) / 2, glass.left, size, scale, host::side_size_on(host::MonId::HOME, cx), work)
+    } else {
+        rules::rect((anchor.rect.left + anchor.rect.right) / 2, anchor.clear_top.min(anchor.rect.top), anchor.rect.bottom, size, scale, work)
+    };
     let dark = island_glass.borrow().dark();
     let text = anchor.text.clone();
     let _ = handle.update(cx, |v, _, cx| v.set_text(text, cx));
@@ -264,6 +271,14 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
     };
     // show without activating (never brought to the front: the program in front keeps the keyboard), then the glass
     cx.spawn(async move |cx| {
+        // The new text is drawn first, then the window is shown: shown at once, it came up for a frame with the previous tip's text
+        // and size and then changed (issue 147: the drawer's tips were "redrawing twice"). One frame's wait.
+        let _ = handle.update(cx, |_, window, _| window.refresh());
+        cx.background_executor().timer(Duration::from_millis(17)).await;
+        // (closed or swapped meanwhile: nothing is shown)
+        if cx.update(|cx| cx.try_global::<TipHost>().is_none_or(|h| h.generation != generation)) {
+            return;
+        }
         rf_win::window::set_dark_mode(hwnd, dark);
         geo::show_at(hwnd, rect);
         cx.update(|cx| {
@@ -274,6 +289,26 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
     })
     .detach();
 }
+
+/// The tip's text as the tip window draws it (its font at 12 px): the widest line's width, logical px, and how many lines it takes when
+/// a line wider than [`rules::MAX_TEXT_W`] wraps there (`rules::size` makes the window's size from them).
+fn measure(text: &str, window: &Window) -> (f32, usize) {
+    let text: SharedString = text.to_string().into();
+    let run = window.text_style().to_run(text.len());
+    match window.text_system().shape_text(text, px(TEXT_PX), &[run], Some(px(rules::MAX_TEXT_W)), None) {
+        Ok(lines) => (
+            lines.iter().map(|l| f32::from(l.width())).fold(0.0, f32::max),
+            lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum(),
+        ),
+        Err(e) => {
+            log::warn!("tray: the tip's text could not be measured: {e:#}");
+            (rules::MAX_TEXT_W, rules::MAX_LINES)
+        }
+    }
+}
+
+/// The tip's text size, logical px.
+const TEXT_PX: f32 = 12.0;
 
 /// The tip is going off the screen (unless it was opened again meanwhile): the host forgets it and gives the window to hide.
 fn hide_begin(cx: &mut App) -> Option<(WindowHandle<TipView>, isize)> {
@@ -348,7 +383,7 @@ impl TipView {
     /// The window is on the screen: the glass goes on.
     fn on_shown(&mut self, dark: bool, cx: &mut Context<Self>) {
         if self.popup.is_none() && self.shown {
-            self.popup = Some(PopupGlass::start_panel(self.hwnd, dark));
+            self.popup = Some(PopupGlass::start_dock_panel(self.hwnd, dark));
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
         cx.notify();
@@ -372,12 +407,12 @@ impl Render for TipView {
         }
         let (pal, _) = host::frame_palette(&self.island, window);
         let dark = pal.mix < 0.5;
-        let fill = glass_watch::panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
+        let fill = glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
         div()
             .size_full()
             .bg(fill)
             .text_color(pal.text().hsla())
-            .text_size(px(12.))
+            .text_size(px(TEXT_PX))
             .px(px(rules::PAD_X))
             .py(px(rules::PAD_Y))
             .child(div().w_full().line_height(px(rules::LINE_H)).line_clamp(rules::MAX_LINES).text_ellipsis().child(self.text.clone()))

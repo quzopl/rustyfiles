@@ -125,6 +125,10 @@ fn app_label(k: AppKind) -> &'static str {
         AppKind::Explorer => t!("Dosya Gezgini"),
         AppKind::Files => "Files",
         AppKind::FilePilot => "File Pilot",
+        AppKind::Arke => "Arke",
+        AppKind::ExplorerPlusPlus => "Explorer++",
+        AppKind::DoubleCommander => "Double Commander",
+        AppKind::Sigma => "Sigma",
     }
 }
 
@@ -264,6 +268,10 @@ fn app_key(k: AppKind) -> &'static str {
         AppKind::Explorer => "ex",
         AppKind::Files => "fi",
         AppKind::FilePilot => "fp",
+        AppKind::Arke => "ar",
+        AppKind::ExplorerPlusPlus => "xp",
+        AppKind::DoubleCommander => "dc",
+        AppKind::Sigma => "sg",
     }
 }
 
@@ -473,108 +481,192 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// The result card as SVG (1200 × 675, the size social sites show whole).
+/// The first line of the card's headline: what was opened.
+fn folder_phrase(t: OpenTest) -> &'static str {
+    match t {
+        OpenTest::Start => t!("Boş bir klasörü"),
+        OpenTest::Files1k => t!("1.000 dosyalık bir klasörü"),
+        OpenTest::Files10k => t!("10.000 dosyalık bir klasörü"),
+        OpenTest::Files100k => t!("100.000 dosyalık bir klasörü"),
+        OpenTest::Images => t!("2.000 resimli bir klasörü"),
+    }
+}
+
+/// `text` as SVG tspans, with the part `{x}` stands for in `accent` (the rest takes the text element's own colour).
+fn with_accent(text: &str, x: &str, accent: &str) -> String {
+    match text.split_once("{x}") {
+        Some((a, b)) => format!("{}<tspan fill=\"{accent}\">{}</tspan>{}", esc(a), esc(x), esc(b)),
+        None => esc(text),
+    }
+}
+
+/// The result card as SVG (1200 × 675, the size social sites show whole), in the look of rustyfiles' posts: the near-black
+/// background with its dot grid and ember glow, the wordmark, a headline in Bricolage Grotesque that says in words what was
+/// measured, the bars, and the big numbers in Doto, each with what it counts and both times under it.
 fn card_svg(r: &Results) -> String {
-    // 1200 × 675, the size social sites show whole; the same look as rustyfiles' posts:
-    // two-tone wordmark, one big multiplier, bars, three figures, a warm glow
-    let (w, h) = (1200.0, 675.0);
-    let orange = "#ff6a1a";
+    const INK: &str = "#f2f0ec";
+    const DIM: &str = "#9d9ba2";
+    const FAINT: &str = "#6c6a72";
+    const EMBER: &str = "#ff6a1a";
+    // (quoted: a family name with "96pt" in it is not a CSS identifier, and an unquoted one dropped the whole list)
+    const HEAD: &str = "font-family=\"'Bricolage Grotesque 96pt', 'Bricolage Grotesque 96pt SemiBold', 'Segoe UI'\" font-weight=\"600\"";
+    const BODY: &str = "font-family=\"'Bricolage Grotesque', 'Segoe UI'\" font-weight=\"400\"";
+    const NUM: &str = "font-family=\"'Doto', 'Doto Black', 'Segoe UI'\" font-weight=\"900\"";
+    let (w, h, m): (f64, f64, f64) = (1200.0, 675.0, 64.0);
     let test = if r.open.iter().any(|o| o.test == OpenTest::Files100k) { OpenTest::Files100k } else { r.open.iter().map(|o| o.test).find(|t| *t != OpenTest::Start).unwrap_or(OpenTest::Files10k) };
     let row = r.open.iter().find(|o| o.test == test);
-    let rows: Vec<(AppKind, f64, bool)> = row.map(|o| o.apps.iter().filter_map(|a| a.median().map(|m| (a.app, m.settled_ms, m.shared))).collect()).unwrap_or_default();
+    let mut rows: Vec<(AppKind, f64, bool)> = row.map(|o| o.apps.iter().filter_map(|a| a.median().map(|m| (a.app, m.settled_ms, m.shared))).collect()).unwrap_or_default();
+    rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // at most four bars: rustyfiles and File Explorer always, then the fastest of the others (one very slow app would shrink the
+    // others to dots)
+    let mut keep: Vec<(AppKind, f64, bool)> = rows.iter().filter(|x| matches!(x.0, AppKind::Rustyfiles | AppKind::Explorer)).cloned().collect();
+    for x in &rows {
+        if keep.len() >= 4 {
+            break;
+        }
+        if !keep.iter().any(|k| k.0 == x.0) {
+            keep.push(x.clone());
+        }
+    }
+    keep.sort_by(|a, b| a.1.total_cmp(&b.1));
     let ours = rows.iter().find(|x| x.0 == AppKind::Rustyfiles).map(|x| x.1);
     let explorer = rows.iter().find(|x| x.0 == AppKind::Explorer).map(|x| x.1);
+
+    // the background, the wordmark, who measured it where
     let mut s = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
 <defs>
-<radialGradient id="glow" cx="0.82" cy="0.42" r="0.55"><stop offset="0" stop-color="{orange}" stop-opacity="0.16"/><stop offset="1" stop-color="{orange}" stop-opacity="0"/></radialGradient>
-<linearGradient id="hot" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="{orange}"/><stop offset="1" stop-color="#ff8a45"/></linearGradient>
+<pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="12" cy="12" r="1" fill="#ffffff" fill-opacity="0.055"/></pattern>
+<radialGradient id="glow" cx="0.86" cy="0.02" r="0.62"><stop offset="0" stop-color="{EMBER}" stop-opacity="0.30"/><stop offset="1" stop-color="{EMBER}" stop-opacity="0"/></radialGradient>
+<radialGradient id="glow2" cx="0.02" cy="1.0" r="0.45"><stop offset="0" stop-color="#d9480f" stop-opacity="0.13"/><stop offset="1" stop-color="#d9480f" stop-opacity="0"/></radialGradient>
+<linearGradient id="hot" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="{EMBER}"/><stop offset="1" stop-color="#ff8a45"/></linearGradient>
 </defs>
-<rect width="{w}" height="{h}" fill="#0f1013"/>
+<rect width="{w}" height="{h}" fill="#050505"/>
+<rect width="{w}" height="{h}" fill="url(#dots)"/>
 <rect width="{w}" height="{h}" fill="url(#glow)"/>
-<text x="64" y="104" font-size="66" font-weight="800" letter-spacing="-2" fill="#f2f2f4">rusty<tspan fill="{orange}">files</tspan></text>
-<text x="66" y="146" font-size="24" fill="#a3a6b0">{}</text>
-<text x="66" y="178" font-size="18" fill="#6e717b">{}</text>
+<rect width="{w}" height="{h}" fill="url(#glow2)"/>
+{}
+<text x="{}" y="74" {BODY} font-size="21" fill="{DIM}" text-anchor="end">{}</text>
+<text x="{}" y="98" {BODY} font-size="15" fill="{FAINT}" text-anchor="end">{}</text>
 "##,
+        crate::brand::wordmark_nested(m as f32, 46.0, 50.0, INK),
+        w - m,
         esc(t!("Bilgisayarımdaki hız testi")),
+        w - m,
         esc(&machine_line(&r.machine)),
     );
-    // the headline: how much faster than File Explorer at opening the folder
-    if let (Some(a), Some(b)) = (ours, explorer) {
-        let headline = if b > a * 1.05 { times(b, a) } else { "=".into() };
-        s.push_str(&format!(
-            r##"<text x="62" y="330" font-size="132" font-weight="800" letter-spacing="-5" fill="{orange}">{}</text>
-<text x="66" y="378" font-size="28" fill="#f2f2f4">{}</text>
-<text x="66" y="410" font-size="20" fill="#6e717b">{}</text>
+
+    // the headline, in words: what was opened, and how it went against File Explorer
+    let second = match (ours, explorer) {
+        (Some(a), Some(b)) if b > a * 1.05 => with_accent(t!("Dosya Gezgini'nden {x} hızlı açar"), &times(b, a), EMBER),
+        (Some(_), Some(_)) => esc(t!("Dosya Gezgini kadar hızlı açar")),
+        (Some(a), None) => with_accent(t!("{x} içinde açar"), &ms(a), EMBER),
+        _ => String::new(),
+    };
+    s.push_str(&format!(
+        r##"<text x="{m}" y="196" {HEAD} font-size="56" letter-spacing="-1.2" fill="{INK}">{}</text>
+<text x="{m}" y="260" {HEAD} font-size="56" letter-spacing="-1.2" fill="{INK}">{second}</text>
 "##,
-            esc(&headline),
-            esc(if b > a * 1.05 { t!("Dosya Gezgini'nden hızlı") } else { t!("Dosya Gezgini kadar hızlı") }),
-            esc(&t!("{test}: klasörün açılması").replace("{test}", test_label(test))),
-        ));
-    }
-    // bars on the right
-    let longest = rows.iter().map(|x| x.1).fold(1.0, f64::max);
-    let (bx, bw) = (640.0, 420.0);
-    s.push_str(&format!(r##"<text x="{bx}" y="236" font-size="18" fill="#6e717b">{}</text>"##, esc(t!("Klasörün açılması, gerçek hızda"))));
-    for (i, (app, v, shared)) in rows.iter().enumerate() {
-        let y = 262.0 + i as f64 * 62.0;
-        let len = (v / longest * bw).max(10.0);
+        esc(folder_phrase(test)),
+    ));
+
+    // the bars: each app opening that folder, from a cold start
+    let longest = keep.iter().map(|x| x.1).fold(1.0, f64::max);
+    let (lx, bx, bw) = (m, m + 200.0, w - 2.0 * m - 200.0 - 110.0);
+    s.push_str(&format!(
+        r##"<text x="{m}" y="316" {BODY} font-size="16" fill="{FAINT}">{}</text>"##,
+        esc(&format!("{} · {} · {}", t!("Klasörün açılması, gerçek hızda"), test_label(test), t!("kısa olan daha iyi")))
+    ));
+    for (i, (app, v, shared)) in keep.iter().enumerate() {
+        let y = 334.0 + i as f64 * 30.0;
+        let len = (v / longest * bw).max(8.0);
         let mine = *app == AppKind::Rustyfiles;
         s.push_str(&format!(
-            r##"<text x="{bx}" y="{}" font-size="20" fill="{}">{}</text><text x="{}" y="{}" font-size="20" font-weight="600" fill="{}" text-anchor="end">{}{}</text><rect x="{bx}" y="{}" width="{len:.0}" height="16" rx="5" fill="{}"/>"##,
-            y + 18.0,
-            if mine { "#f2f2f4" } else { "#a3a6b0" },
+            r##"<text x="{lx}" y="{}" {} font-size="18" fill="{}">{}</text><rect x="{bx}" y="{}" width="{bw:.0}" height="12" rx="6" fill="#ffffff" fill-opacity="0.04"/><rect x="{bx}" y="{}" width="{len:.0}" height="12" rx="6" fill="{}"/><text x="{}" y="{}" {HEAD} font-size="18" fill="{}" text-anchor="end">{}{}</text>"##,
+            y + 15.0,
+            if mine { HEAD } else { BODY },
+            if mine { INK } else { DIM },
             esc(app_label(*app)),
-            bx + bw + 76.0,
-            y + 18.0,
-            if mine { "#ff8a45" } else { "#f2f2f4" },
+            y + 4.0,
+            y + 4.0,
+            if mine { "url(#hot)" } else { "#3a3940" },
+            w - m,
+            y + 15.0,
+            if mine { EMBER } else { DIM },
             esc(&ms(*v)),
             if *shared { " *" } else { "" },
-            y + 28.0,
-            if mine { "url(#hot)" } else { "#444955" },
         ));
     }
-    // three figures
-    let mut cells: Vec<(String, String)> = Vec::new();
-    if let Some(v) = &r.engines.copy_small {
-        if let (Some(a), Some(b)) = (v.ours_ms, v.windows_ms) {
-            cells.push((times(b, a), t!("10.000 küçük dosya kopyalama").to_string()));
+
+    // the big numbers, each with what it counts and both times
+    struct Cell {
+        big: String,
+        word: &'static str,
+        what: String,
+        times: String,
+    }
+    let mut cells: Vec<Cell> = Vec::new();
+    for (v, what) in [(&r.engines.copy_small, t!("10.000 küçük dosya kopyalama")), (&r.engines.unzip, t!("ZIP çıkarma: 10.000 dosya"))] {
+        if let Some(v) = v
+            && let (Some(a), Some(b)) = (v.ours_ms, v.windows_ms)
+        {
+            cells.push(Cell { big: times(b, a), word: t!("daha hızlı"), what: what.to_string(), times: format!("rustyfiles {} · Windows {}", ms(a), ms(b)) });
         }
     }
-    if let Some(v) = &r.engines.unzip {
-        if let (Some(a), Some(b)) = (v.ours_ms, v.windows_ms) {
-            cells.push((times(b, a), t!("ZIP çıkarma: 10.000 dosya").to_string()));
-        }
+    // the memory with that folder open, when it is less than File Explorer's (Task Manager's figure)
+    let memory = |k: AppKind| row.and_then(|o| o.apps.iter().find(|a| a.app == k)).and_then(|a| a.median()).filter(|m| m.private_ws > 0).map(|m| m.private_ws);
+    if let (Some(a), Some(b)) = (memory(AppKind::Rustyfiles), memory(AppKind::Explorer))
+        && b as f64 > a as f64 * 1.1
+    {
+        cells.push(Cell {
+            big: mb(a),
+            word: "",
+            what: t!("bellek, klasör açıkken").to_string(),
+            times: format!("{} {}", app_label(AppKind::Explorer), mb(b)),
+        });
     }
-    if let Some(m) = row.and_then(|o| o.apps.iter().find(|a| a.app == AppKind::Rustyfiles)).and_then(|a| a.median()) {
-        cells.push((ms(m.cpu_ms), t!("işlemci süresi").to_string()));
-    }
-    let n = cells.len().max(1) as f64;
-    let (cx0, cw, cy) = (64.0, (w - 128.0) / n, 470.0);
+    let cells = &cells[..cells.len().min(3)];
+    let (cy, ch) = (500.0, 112.0);
     if !cells.is_empty() {
-        s.push_str(&format!(r##"<rect x="{cx0}" y="{cy}" width="{}" height="104" rx="16" fill="#17191e" stroke="#262932"/>"##, w - 128.0));
-    }
-    for (i, (big, small)) in cells.iter().enumerate() {
-        let x = cx0 + i as f64 * cw;
-        if i > 0 {
-            s.push_str(&format!(r##"<line x1="{x}" y1="{}" x2="{x}" y2="{}" stroke="#262932"/>"##, cy, cy + 104.0));
+        let cw = (w - 2.0 * m) / cells.len() as f64;
+        s.push_str(&format!(r##"<rect x="{m}" y="{cy}" width="{}" height="{ch}" rx="18" fill="#ffffff" fill-opacity="0.035" stroke="#ffffff" stroke-opacity="0.09"/>"##, w - 2.0 * m));
+        for (i, c) in cells.iter().enumerate() {
+            let x = m + i as f64 * cw + 28.0;
+            if i > 0 {
+                s.push_str(&format!(r##"<line x1="{0}" y1="{1}" x2="{0}" y2="{2}" stroke="#ffffff" stroke-opacity="0.09"/>"##, x - 28.0, cy + 16.0, cy + ch - 16.0));
+            }
+            // the multiplier's "×" in Bricolage: Doto's would be a dot pattern too small to read
+            let (num, sign) = match c.big.strip_suffix('×') {
+                Some(n) => (n.to_string(), "×"),
+                None => (c.big.clone(), ""),
+            };
+            // the digits in Doto; a decimal point in Bricolage (Doto's is one dot, lost beside the digits)
+            let digits = match num.split_once('.') {
+                Some((a, b)) => format!("{}</tspan><tspan {HEAD} font-size=\"40\">.</tspan><tspan {NUM} font-size=\"46\">{}", esc(a), esc(b)),
+                None => esc(&num),
+            };
+            s.push_str(&format!(
+                r##"<text x="{x}" y="{}" fill="{EMBER}"><tspan {NUM} font-size="46">{}</tspan><tspan {HEAD} font-size="30" dx="3">{sign}</tspan><tspan {BODY} font-size="19" fill="{DIM}" dx="8">{}</tspan></text><text x="{x}" y="{}" {BODY} font-size="17" fill="{INK}">{}</text><text x="{x}" y="{}" {BODY} font-size="14" fill="{FAINT}">{}</text>"##,
+                cy + 50.0,
+                digits,
+                esc(c.word),
+                cy + 76.0,
+                esc(&c.what),
+                cy + 97.0,
+                esc(&c.times),
+            ));
         }
-        s.push_str(&format!(
-            r##"<text x="{}" y="{}" font-size="44" font-weight="800" letter-spacing="-1" fill="#f2f2f4">{}</text><text x="{}" y="{}" font-size="18" fill="#a3a6b0">{}</text>"##,
-            x + 28.0,
-            cy + 56.0,
-            esc(big),
-            x + 30.0,
-            cy + 86.0,
-            esc(small)
-        ));
     }
+
+    // the footer
+    let shared_note = if keep.iter().any(|x| x.2) { format!(" · * {}", t!("uygulama zaten çalışıyordu (sıfırdan açılış değil)")) } else { String::new() };
     s.push_str(&format!(
-        r##"<text x="64" y="{}" font-size="22" font-weight="600" fill="#ff8a45">rustyfiles.com</text><text x="{}" y="{}" font-size="17" fill="#6e717b" text-anchor="end">{}</text></svg>"##,
-        h - 40.0,
-        w - 64.0,
-        h - 40.0,
-        esc(t!("Kendi bildirdiği sonuç · ücretsiz ve açık kaynak · Windows"))
+        r##"<text x="{m}" y="{}" {HEAD} font-size="20" fill="{EMBER}">rustyfiles.com</text><text x="{}" y="{}" {BODY} font-size="14" fill="{FAINT}" text-anchor="end">{}{}</text></svg>"##,
+        h - 34.0,
+        w - m,
+        h - 34.0,
+        esc(t!("Kendi bildirdiği sonuç · ücretsiz ve açık kaynak · Windows")),
+        esc(&shared_note),
     ));
     s
 }
@@ -600,19 +692,24 @@ fn copy_picture(window: &Window, cx: &mut App) {
     let Some(r) = state(cx).results.clone() else { return };
     let owner = hwnd(window);
     let svg = card_svg(&r);
-    match rf_win::bench::render_card(&svg, 1.0) {
-        Ok(pic) => {
-            // also kept as a file next to the results, for attaching
-            let path = crate::bench::bench_dir().join("rustyfiles-speed-test.png");
-            let _ = std::fs::write(&path, &pic.png);
-            let ok = owner.is_some_and(|h| rf_win::clipboard::set_image(windows::Win32::Foundation::HWND(h as *mut _), pic.width, pic.height, &pic.rgba, &pic.png).is_ok());
-            note(if ok { t!("Sonuç kartı panoya kopyalandı") } else { t!("Panoya kopyalanamadı") }, cx);
-        }
-        Err(e) => {
-            log::warn!("bench card: {e:#}");
-            note(t!("Kart çizilemedi"), cx);
-        }
-    }
+    // drawn off the UI thread: the first drawing also reads the system's fonts, which took long enough to freeze the window
+    cx.spawn(async move |cx| {
+        let pic = cx.background_executor().spawn(async move { rf_win::bench::render_card(&svg, 1.0, crate::brand::FONTS) }).await;
+        let _ = cx.update(|cx| match pic {
+            Ok(pic) => {
+                // also kept as a file next to the results, for attaching
+                let path = crate::bench::bench_dir().join("rustyfiles-speed-test.png");
+                let _ = std::fs::write(&path, &pic.png);
+                let ok = owner.is_some_and(|h| rf_win::clipboard::set_image(windows::Win32::Foundation::HWND(h as *mut _), pic.width, pic.height, &pic.rgba, &pic.png).is_ok());
+                note(if ok { t!("Sonuç kartı panoya kopyalandı") } else { t!("Panoya kopyalanamadı") }, cx);
+            }
+            Err(e) => {
+                log::warn!("bench card: {e:#}");
+                note(t!("Kart çizilemedi"), cx);
+            }
+        });
+    })
+    .detach();
 }
 
 /// Saves the card to Downloads and opens it.
@@ -620,7 +717,7 @@ fn save_picture(cx: &mut App) {
     let Some(r) = state(cx).results.clone() else { return };
     let svg = card_svg(&r);
     std::thread::spawn(move || {
-        let Ok(pic) = rf_win::bench::render_card(&svg, 1.0) else { return };
+        let Ok(pic) = rf_win::bench::render_card(&svg, 1.0, crate::brand::FONTS) else { return };
         let dir = rf_win::known::KnownFolder::Downloads.path().unwrap_or_else(std::env::temp_dir);
         let path = rf_win::fileops::unique_name(&dir, "rustyfiles speed test", ".png");
         if std::fs::write(&path, &pic.png).is_ok() {
@@ -671,7 +768,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let machine = st.machine.as_ref().map(machine_line).unwrap_or_default();
     let mut chips = h_flex().gap_2().flex_wrap().child(chip(p, "bench-app-rf", "rustyfiles", true, true, |_| {}));
     let installed: Vec<AppKind> = st.detected.iter().map(|a| a.kind).collect();
-    for kind in [AppKind::Explorer, AppKind::Files, AppKind::FilePilot] {
+    for kind in [AppKind::Explorer, AppKind::Files, AppKind::FilePilot, AppKind::Arke, AppKind::ExplorerPlusPlus, AppKind::DoubleCommander, AppKind::Sigma] {
         let here = installed.contains(&kind);
         let on = here && !st.off.contains(&kind);
         let label = if here { app_label(kind).to_string() } else { format!("{} · {}", app_label(kind), t!("kurulu değil")) };
@@ -795,7 +892,8 @@ fn chip(p: &Palette, id: impl Into<ElementId>, label: &str, on: bool, locked: bo
 }
 
 fn race_card(p: &Palette, r: &Results, race: OpenTest, elapsed: f64) -> AnyElement {
-    let mut tabs = h_flex().gap_1();
+    // (they go on to a second line where the page is narrow)
+    let mut tabs = h_flex().gap_1().flex_wrap();
     for (i, o) in r.open.iter().enumerate() {
         let t = o.test;
         let on = t == race;
@@ -871,45 +969,50 @@ fn race_card(p: &Palette, r: &Results, race: OpenTest, elapsed: f64) -> AnyEleme
         .into_any_element()
 }
 
+/// The details of each opening, one block per test: a row per app with its time and, beside it, what the machine paid (processor time,
+/// memory). Stacked, not a table with a column per app: the settings page is narrow, and four columns of two lines did not fit in it
+/// (the Files column was cut off and the cells broke mid-word).
 fn table_card(p: &Palette, r: &Results) -> AnyElement {
-    let apps: Vec<AppKind> = r.open.first().map(|o| o.apps.iter().map(|a| a.app).collect()).unwrap_or_default();
-    let col = || div().flex_1().min_w(px(110.));
-    let mut head = h_flex().px_4().py_2().gap_3().text_xs().text_color(p.text_secondary).child(div().w(px(150.)).flex_shrink_0().child(t!("Test")));
-    for a in &apps {
-        head = head.child(col().child(app_label(*a)));
-    }
-    let mut table = v_flex().child(head);
-    for o in &r.open {
+    let mut list = v_flex();
+    for (i, o) in r.open.iter().enumerate() {
         let best = o.apps.iter().filter_map(|a| a.median().map(|m| m.settled_ms)).fold(f64::MAX, f64::min);
-        let mut row = h_flex().px_4().py_2p5().gap_3().border_t_1().border_color(p.divider).items_start().child(div().w(px(150.)).flex_shrink_0().text_sm().child(test_label(o.test)));
+        let mut block = v_flex().px_4().py_3().gap_1p5().when(i > 0, |d| d.border_t_1().border_color(p.divider)).child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(test_label(o.test)));
         for a in &o.apps {
-            let cell = match (a.median(), &a.error) {
+            let (time, cost, winner) = match (a.median(), &a.error) {
                 (Some(m), _) => {
-                    let winner = m.settled_ms == best;
                     // Task Manager's figure; older results: private bytes, else the working set
                     let mem = if m.private_ws > 0 { mb(m.private_ws) } else if m.private > 0 { mb(m.private) } else { mb(m.ram) };
-                    v_flex()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(if winner { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                .text_color(if winner { p.accent } else { p.text })
-                                .child(format!("{}{}{}", ms(m.settled_ms), if m.shared { " *" } else { "" }, if m.timed_out { " ⏱" } else { "" })),
-                        )
-                        .child(div().text_xs().text_color(p.text_secondary).child(format!("{} {} · {} {}", t!("işlemci"), ms(m.cpu_ms), t!("bellek"), mem)))
-                        .into_any_element()
+                    (
+                        format!("{}{}{}", ms(m.settled_ms), if m.shared { " *" } else { "" }, if m.timed_out { " ⏱" } else { "" }),
+                        format!("{} {} · {} {}", t!("işlemci"), ms(m.cpu_ms), t!("bellek"), mem),
+                        m.settled_ms == best,
+                    )
                 }
-                (None, Some(e)) => div().text_xs().text_color(p.text_tertiary).child(format!("{} ({})", t!("ölçülemedi"), e.chars().take(60).collect::<String>())).into_any_element(),
-                _ => div().child("—").into_any_element(),
+                (None, Some(e)) => ("—".to_string(), format!("{} ({})", t!("ölçülemedi"), e.chars().take(60).collect::<String>()), false),
+                _ => ("—".to_string(), String::new(), false),
             };
-            row = row.child(col().child(cell));
+            block = block.child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().w(px(112.)).flex_shrink_0().text_sm().text_color(p.text_secondary).truncate().child(app_label(a.app)))
+                    .child(
+                        div()
+                            .w(px(84.))
+                            .flex_shrink_0()
+                            .text_sm()
+                            .font_weight(if winner { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .text_color(if winner { p.accent } else { p.text })
+                            .child(time),
+                    )
+                    .child(div().flex_1().min_w_0().text_xs().text_color(p.text_tertiary).child(cost)),
+            );
         }
-        table = table.child(row);
+        list = list.child(block);
     }
     shell(p)
-        .child(h_flex().px_4().pt_4().pb_2().child(div().font_weight(FontWeight::SEMIBOLD).child(t!("Ayrıntılar: süre, işlemci ve bellek"))))
-        .child(table)
+        .child(h_flex().px_4().pt_4().pb_1().child(div().font_weight(FontWeight::SEMIBOLD).child(t!("Ayrıntılar: süre, işlemci ve bellek"))))
+        .child(list)
         .into_any_element()
 }
 
@@ -966,30 +1069,31 @@ fn engines_card(p: &Palette, r: &Results) -> Option<AnyElement> {
     if rows.is_empty() {
         return None;
     }
+    // each row stacked: the name with the verdict at its right, then the times, then what they cost (a fixed name column squeezed the
+    // times into a column a few letters wide on the narrow settings page)
     let mut list = v_flex();
     for (i, (label, detail, verdict, usage)) in rows.into_iter().enumerate() {
         list = list.child(
-            h_flex()
+            v_flex()
                 .px_4()
-                .py_2p5()
-                .gap_3()
-                .items_center()
+                .py_3()
+                .gap_1()
                 .when(i > 0, |d| d.border_t_1().border_color(p.divider))
-                .child(div().w(px(230.)).flex_shrink_0().text_sm().child(label))
                 .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().text_sm().text_color(p.text_secondary).child(detail))
-                        // what each side cost the machine, under the times
-                        .when(!usage.is_empty(), |d| d.child(div().text_xs().text_color(p.text_tertiary).child(usage))),
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).child(label))
+                        .when(!verdict.is_empty(), |d| d.child(div().flex_shrink_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(verdict))),
                 )
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(verdict)),
+                .child(div().text_sm().text_color(p.text_secondary).child(detail))
+                // what each side cost the machine, under the times
+                .when(!usage.is_empty(), |d| d.child(div().text_xs().text_color(p.text_tertiary).child(usage))),
         );
     }
     Some(
         shell(p)
-            .child(h_flex().px_4().pt_4().pb_2().child(div().font_weight(FontWeight::SEMIBOLD).child(t!("rustyfiles motorları ve Windows"))))
+            .child(h_flex().px_4().pt_4().pb_1().child(div().font_weight(FontWeight::SEMIBOLD).child(t!("rustyfiles motorları ve Windows"))))
             .child(list)
             .into_any_element(),
     )
@@ -1018,7 +1122,13 @@ fn star_card(p: &Palette, r: &Results) -> AnyElement {
                         .child(div().text_sm().text_color(p.text_secondary).child(t!(
                             "rustyfiles ücretsiz ve tek kişinin emeği. Beğendiysen GitHub'da bir yıldız ver: başkalarının da bulmasına yardım eder."
                         ))),
-                )
+                ),
+        )
+        // the buttons under the words (beside them they squeezed the sentence into a narrow column)
+        .child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
                 .child(button("bench-star", p, L::Star, t!("Yıldız ver"), true, |_, cx| {
                     open_url(REPO.into());
                     settings::update(cx, |s| s.star_asked = true);
@@ -1075,10 +1185,31 @@ mod tests {
     /// Draws the card from the last results on this machine (when there are any) to %TEMP%.
     #[test]
     fn card_renders() {
-        let Some(r) = crate::bench::last_results() else { return };
-        let pic = rf_win::bench::render_card(&super::card_svg(&r), 1.0).unwrap();
-        assert_eq!((pic.width, pic.height), (1200, 675));
-        std::fs::write(std::env::temp_dir().join("rf-bench-card.png"), &pic.png).unwrap();
+        for (name, r) in [("rf-bench-card.png", crate::bench::last_results().filter(|r| !r.open.is_empty())), ("rf-bench-card-sample.png", Some(sample()))] {
+            let Some(r) = r else { continue };
+            let pic = rf_win::bench::render_card(&super::card_svg(&r), 1.0, crate::brand::FONTS).unwrap();
+            assert_eq!((pic.width, pic.height), (1200, 675));
+            std::fs::write(std::env::temp_dir().join(name), &pic.png).unwrap();
+        }
+    }
+
+    /// Results with every part of the card filled (numbers of a real run, rounded).
+    fn sample() -> crate::bench::Results {
+        use crate::bench::{AppRuns, Engines, OpenResults, OpenTest, Results, Versus};
+        use rf_win::bench::{AppKind, Machine, OpenResult};
+        let run = |ms: f64, mb: u64| OpenResult { settled_ms: ms, private_ws: mb << 20, ..Default::default() };
+        let apps = [(AppKind::Rustyfiles, 211.0, 62), (AppKind::Explorer, 1148.0, 87), (AppKind::DoubleCommander, 1395.0, 140), (AppKind::Arke, 358.0, 64), (AppKind::ExplorerPlusPlus, 14913.0, 226)]
+            .into_iter()
+            .map(|(app, ms, mb)| AppRuns { app, runs: vec![run(ms, mb)], error: None })
+            .collect();
+        let v = |ours: f64, windows: f64| Some(Versus { ours_ms: Some(ours), windows_ms: Some(windows), ..Default::default() });
+        Results {
+            when: 0,
+            version: "1.0.7".into(),
+            machine: Machine { cpu: "AMD Ryzen 7 9800X3D 8-Core Processor".into(), cores: 16, ram_gb: 32, windows: "Windows 11 Pro (26300)".into(), disk: "SSD".into() },
+            open: vec![OpenResults { test: OpenTest::Files100k, apps }],
+            engines: Engines { copy_small: v(1779.0, 19379.0), unzip: v(3231.0, 26216.0), ..Default::default() },
+        }
     }
 
     #[test]

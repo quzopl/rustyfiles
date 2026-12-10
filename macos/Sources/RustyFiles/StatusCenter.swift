@@ -24,6 +24,9 @@ final class StatusCenter {
         private(set) var total: UInt64 = 0
         private(set) var state: State = .running
         let cancel: (() -> Void)?
+        /// Pauses (true) or resumes the work; nil: it can't be paused.
+        var pause: ((Bool) -> Void)?
+        private(set) var isPaused = false
         let started = Date()
         private(set) var ended: Date?
         /// Bytes a second, smoothed so the number does not jump about.
@@ -37,6 +40,16 @@ final class StatusCenter {
             self.title = title
             self.folder = folder
             self.cancel = cancel
+        }
+
+        @MainActor func setPaused(_ on: Bool) {
+            guard state == .running, isPaused != on, let pause else { return }
+            isPaused = on
+            pause(on)
+            // the speed starts again from here
+            lastSample = nil
+            speed = 0
+            StatusCenter.shared.changed()
         }
 
         @MainActor func update(done: UInt64, total: UInt64) {
@@ -109,6 +122,8 @@ final class StatusCenter {
     func add(title: String, folder: URL?, cancel: (() -> Void)?) -> Card {
         let c = Card(title: title, folder: folder, cancel: cancel)
         cards.insert(c, at: 0)
+        _ = sweeper
+        dropOld()
         changed()
         return c
     }
@@ -131,6 +146,19 @@ final class StatusCenter {
                 if sent >= 1_000_000_000 { t.invalidate() }
             }
         }
+    }
+
+    /// Settings › Advanced › Clear finished operations: cards that ended longer ago than that go.
+    func dropOld() {
+        let hours = AppSettings.statusClearHours
+        guard hours > 0 else { return }
+        let before = cards.count
+        cards.removeAll { $0.state != .running && ($0.ended.map { -$0.timeIntervalSinceNow > Double(hours) * 3600 } ?? false) }
+        if cards.count != before { changed() }
+    }
+
+    private lazy var sweeper: Timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
+        MainActor.assumeIsolated { StatusCenter.shared.dropOld() }
     }
 
     func clearFinished() {
@@ -161,29 +189,89 @@ final class StatusCenterView: FlippedView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    /// A spring's overshoot, as the Windows notifications panel moves (dock grow_host.rs).
+    private static let spring = CAMediaTimingFunction(controlPoints: 0.34, 1.4, 0.64, 1)
+
     @objc func reload() {
         let cards = StatusCenter.shared.cards
-        if rows.map(\.card.id) != cards.map(\.id) {
-            rows.forEach { $0.removeFromSuperview() }
-            rows = cards.map { StatusCardView($0) }
-            rows.forEach(addSubview)
+        let ids = cards.map(\.id)
+        let animate = AppSettings.animations && window?.isVisible == true
+        var leaving: [StatusCardView] = []
+        if rows.map(\.card.id) != ids {
+            // the cards that stay keep their views, so they can move rather than reappear
+            var kept: [UUID: StatusCardView] = [:]
+            for r in rows { kept[r.card.id] = r }
+            leaving = rows.filter { !ids.contains($0.card.id) }
+            rows = cards.map { c in
+                if let r = kept[c.id] { return r }
+                let r = StatusCardView(c)
+                if animate { r.alphaValue = 0 }
+                addSubview(r)
+                return r
+            }
+            // a new card appears in its place (it fades in there)
+            for (r, f) in zip(rows, frames()) where r.alphaValue == 0 { r.frame = f }
         }
         rows.forEach { $0.needsDisplay = true; $0.needsLayout = true }
         clear.isHidden = !cards.contains { $0.state != .running }
-        let h = max(CGFloat(rows.count) * 86 + 16 + 40, 120)
-        setFrameSize(NSSize(width: 360, height: min(h, 520)))
-        onResize?(frame.size)
-        needsLayout = true
+        guard animate, !leaving.isEmpty || rows.contains(where: { $0.alphaValue < 1 }) else {
+            leaving.forEach { $0.removeFromSuperview() }
+            return resize(animated: false)
+        }
+        // removed cards leave one by one, sliding aside; then the rest close up on a spring
+        for (k, r) in leaving.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05 * Double(k)) {
+                NSAnimationContext.runAnimationGroup { c in
+                    c.duration = 0.16
+                    r.animator().alphaValue = 0
+                    r.animator().setFrameOrigin(NSPoint(x: r.frame.minX + 28, y: r.frame.minY))
+                } completionHandler: {
+                    MainActor.assumeIsolated { r.removeFromSuperview() }
+                }
+            }
+        }
+        let wait = leaving.isEmpty ? 0 : 0.05 * Double(leaving.count - 1) + 0.16
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in self?.resize(animated: true) }
+    }
+
+    /// While the cards move, layout leaves them where the animation has them.
+    private var animating = false
+
+    private func height() -> CGFloat { min(max(CGFloat(rows.count) * 86 + 16 + 40, 120), 520) }
+
+    private func resize(animated: Bool) {
+        let size = NSSize(width: 360, height: height())
+        guard animated else {
+            setFrameSize(size)
+            onResize?(size)
+            needsLayout = true
+            needsDisplay = true
+            return
+        }
+        animating = true
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = 0.38
+            c.timingFunction = Self.spring
+            c.allowsImplicitAnimation = true
+            onResize?(size)
+            setFrameSize(size)
+            for (r, f) in zip(rows, frames()) {
+                r.animator().frame = f
+                r.animator().alphaValue = 1
+            }
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated { self?.animating = false }
+        }
         needsDisplay = true
+    }
+
+    private func frames() -> [NSRect] {
+        rows.indices.map { NSRect(x: 12, y: 40 + CGFloat($0) * 86, width: bounds.width - 24, height: 78) }
     }
 
     override func layout() {
         super.layout()
-        var y: CGFloat = 40
-        for r in rows {
-            r.frame = NSRect(x: 12, y: y, width: bounds.width - 24, height: 78)
-            y += 86
-        }
+        if !animating { for (r, f) in zip(rows, frames()) { r.frame = f } }
         let cw = clear.intrinsicContentSize.width
         clear.frame = NSRect(x: bounds.width - 12 - cw, y: 10, width: cw, height: 24)
     }
@@ -203,13 +291,23 @@ final class StatusCenterView: FlippedView {
 final class StatusCardView: HoverView {
     let card: StatusCenter.Card
     private let button = IconButton(icon: "x", size: NSSize(width: 28, height: 28), iconSize: 14)
+    /// Pause and resume, for work that can wait (copies and moves, issue 322).
+    private let pauseButton = IconButton(icon: "pause", size: NSSize(width: 28, height: 28), iconSize: 14)
 
     init(_ card: StatusCenter.Card) {
         self.card = card
         super.init(frame: .zero)
         button.tint = { $0.textSecondary }
         button.action = { [weak self] _ in self?.act() }
+        pauseButton.tint = { $0.textSecondary }
+        pauseButton.action = { [weak self] _ in
+            guard let self else { return }
+            self.card.setPaused(!self.card.isPaused)
+            self.needsLayout = true
+            self.needsDisplay = true
+        }
         addSubview(button)
+        addSubview(pauseButton)
     }
 
     @available(*, unavailable)
@@ -226,6 +324,10 @@ final class StatusCardView: HoverView {
     override func layout() {
         super.layout()
         button.frame = NSRect(x: bounds.width - 8 - 28, y: (bounds.height - 28) / 2, width: 28, height: 28)
+        pauseButton.frame = button.frame.offsetBy(dx: -30, dy: 0)
+        pauseButton.isHidden = card.state != .running || card.pause == nil
+        pauseButton.icon = card.isPaused ? "play" : "pause"
+        pauseButton.toolTip = card.isPaused ? String(localized: "Resume") : String(localized: "Pause")
         switch card.state {
         case .running:
             button.icon = "x"
@@ -246,7 +348,7 @@ final class StatusCardView: HoverView {
         path.fill()
         p.border.setStroke()
         path.stroke()
-        let textW = bounds.width - 12 - 44
+        let textW = bounds.width - 12 - (card.state == .running && card.pause != nil ? 74 : 44)
         Draw.text(card.title, in: NSRect(x: 12, y: 8, width: textW, height: 20), font: Metrics.textSm, color: p.text)
         var first = "", second = ""
         var color = p.textSecondary
@@ -264,6 +366,7 @@ final class StatusCardView: HoverView {
                 if !speed.isEmpty { parts.append(speed) }
                 if let left = card.remaining { parts.append(String(localized: "about \(StatusCenter.duration(left)) left")) }
                 second = parts.joined(separator: " · ")
+                if card.isPaused { second = String(localized: "Paused") }
             } else {
                 first = String(localized: "Waiting for the other device…")
             }
@@ -502,6 +605,9 @@ final class FerryQuestionView: FlippedView {
     override func draw(_ dirtyRect: NSRect) {
         guard let question else { return }
         let p = Palette.of(self)
+        if !p.dark && AppSettings.isGlass {
+            Draw.roundedRect(bounds, radius: 16, fill: p.cardBg.withAlphaComponent(0.78))
+        }
         var y: CGFloat = 16
         Draw.icon("send", in: NSRect(x: 16, y: y, width: 16, height: 18), size: 16, color: p.accent)
         Draw.text("Ferry", in: NSRect(x: 16 + 16 + 8, y: y, width: 100, height: 18), font: Metrics.textXs, color: p.textSecondary)

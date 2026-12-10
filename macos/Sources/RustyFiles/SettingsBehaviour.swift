@@ -31,9 +31,71 @@ extension AppSettings {
     }
 
     /// What a new tab shows: "home" (the Home page) or "current" (the folder of the tab it opens from).
+    /// Ctrl+T on Windows, ⌘T here: a new tab starts with its address bar open for typing.
+    static var newTabAddress: Bool {
+        get { flag("newTabAddress", false) }
+        set { store(newValue, "newTabAddress") }
+    }
+
+    /// Tabs have their × (off: ⌘W and a middle click close them; Windows' tab_close_buttons).
+    static var tabCloseButtons: Bool {
+        get { flag("tabCloseButtons", true) }
+        set { store(newValue, "tabCloseButtons") }
+    }
+
+    /// A folder's tab has a button that opens Terminal in that folder (Windows' tab_terminal_button).
+    static var tabTerminal: Bool {
+        get { flag("tabTerminal", false) }
+        set { store(newValue, "tabTerminal") }
+    }
+
+    /// Each tab as wide as its name, 72 to 220 points, instead of all alike (Windows' tab_fit_names).
+    static var tabsFitNames: Bool {
+        get { flag("tabsFitNames", false) }
+        set { store(newValue, "tabsFitNames") }
+    }
+
+    /// Tabs show the folder's whole path in smaller text instead of its name.
+    static var tabPath: Bool {
+        get { flag("tabPath", false) }
+        set { store(newValue, "tabPath") }
+    }
+
     static var newTabOpens: String {
         get { d.string(forKey: "newTabOpens") ?? "home" }
         set { store(newValue, "newTabOpens") }
+    }
+
+    /// Dual pane: each pane shows its own folder's path above it.
+    static var dualPanePaths: Bool {
+        get { flag("dualPanePaths", true) }
+        set { store(newValue, "dualPanePaths") }
+    }
+
+    /// A click on the name of the item already selected renames it once the double-click time is
+    /// over, as in Finder and Explorer.
+    static var slowClickRename: Bool {
+        get { flag("slowClickRename", true) }
+        set { store(newValue, "slowClickRename") }
+    }
+
+    /// Letters typed in a folder go to the filter box instead of selecting the item they start (Windows' type_to_filter).
+    static var typeToFilter: Bool {
+        get { flag("typeToFilter", false) }
+        set { store(newValue, "typeToFilter") }
+    }
+
+    /// Dual pane: the two panes one above the other instead of side by side (Windows' dual_pane_vertical).
+    static var dualStacked: Bool {
+        get { flag("dualStacked", false) }
+        set { store(newValue, "dualStacked") }
+    }
+
+    /// Closing the window's only tab: "window" closes the window, "home" keeps it and goes Home
+    /// (Windows' last_tab_close, issue 456).
+    static var lastTabClose: String {
+        get { d.string(forKey: "lastTabClose") ?? "window" }
+        set { store(newValue, "lastTabClose") }
     }
 
     /// A tab opened from a menu ("Open in new tab") becomes the active one.
@@ -53,11 +115,13 @@ extension AppSettings {
 
     /// The item menu's optional commands (settings.rs `ctx_*`), each on unless turned off.
     enum MenuCommand: String, CaseIterable {
-        case newTab, newWindow, copyPath, alias, pin, archive, tags, ferry, terminal
+        case open, newTab, backgroundTab, newWindow, copyPath, alias, pin, archive, tags, select, ferry, terminal, refresh, properties
 
         var title: String {
             switch self {
+            case .open: String(localized: "Open")
             case .newTab: String(localized: "Open in new tab")
+            case .backgroundTab: String(localized: "Open in new tab in background")
             case .newWindow: String(localized: "Open in new window")
             case .copyPath: String(localized: "Copy item path")
             case .alias: String(localized: "Make alias")
@@ -66,13 +130,28 @@ extension AppSettings {
             case .tags: String(localized: "Tags")
             case .ferry: String(localized: "Send with Ferry")
             case .terminal: String(localized: "Open in Terminal")
+            case .select: String(localized: "Select")
+            case .refresh: String(localized: "Refresh")
+            case .properties: String(localized: "Properties")
             }
         }
     }
 
-    static func shows(_ c: MenuCommand) -> Bool { !(d.stringArray(forKey: "menuHidden") ?? []).contains(c.rawValue) }
+    /// Commands a menu leaves out until they are turned on (Windows' defaults).
+    static let menuOffByDefault: Set<MenuCommand> = [.backgroundTab]
+
+    static func shows(_ c: MenuCommand) -> Bool {
+        if menuOffByDefault.contains(c) { return (d.stringArray(forKey: "menuShown") ?? []).contains(c.rawValue) }
+        return !(d.stringArray(forKey: "menuHidden") ?? []).contains(c.rawValue)
+    }
 
     static func setShows(_ c: MenuCommand, _ on: Bool) {
+        if menuOffByDefault.contains(c) {
+            var shown = Set(d.stringArray(forKey: "menuShown") ?? [])
+            if on { shown.insert(c.rawValue) } else { shown.remove(c.rawValue) }
+            store(Array(shown).sorted(), "menuShown")
+            return
+        }
         var hidden = Set(d.stringArray(forKey: "menuHidden") ?? [])
         if on { hidden.remove(c.rawValue) } else { hidden.insert(c.rawValue) }
         store(Array(hidden).sorted(), "menuHidden")
@@ -87,6 +166,12 @@ extension AppSettings {
     }
 
     /// Resting the pointer on a row selects it.
+    /// The details shown when the pointer rests on an item (size, dates, a picture's size).
+    static var hoverDetails: Bool {
+        get { flag("hoverDetails", true) }
+        set { store(newValue, "hoverDetails") }
+    }
+
     static var selectOnHover: Bool {
         get { flag("selectOnHover", false) }
         set { store(newValue, "selectOnHover") }
@@ -127,7 +212,7 @@ extension AppSettings {
     }
 
     static var doubleClickEmptyGoesUp: Bool {
-        get { flag("doubleClickEmptyGoesUp", false) }
+        get { flag("doubleClickEmptyGoesUp", true) }
         set { store(newValue, "doubleClickEmptyGoesUp") }
     }
 
@@ -146,12 +231,37 @@ extension AppSettings {
         set { store(newValue, "archivesAsFolders") }
     }
 
+    /// Where an archive opened like a folder goes: "here" (this tab), "tab" or "window".
+    static var archivesOpenIn: String {
+        get { d.string(forKey: "archivesOpenIn") ?? "here" }
+        set { store(newValue, "archivesOpenIn") }
+    }
+
     static var openAfterExtract: Bool {
         get { flag("openAfterExtract", false) }
         set { store(newValue, "openAfterExtract") }
     }
 
+    /// Whether horizontal swipes navigate back and forward by default.
+    static var swipeNavigation: Bool {
+        get { flag("swipeNavigation", true) }
+        set { store(newValue, "swipeNavigation") }
+    }
+
     /// The Size column shows folders' sizes by itself, worked out in the background.
+    /// Folder sizes are worked out at the top of a drive too (/, a USB disk's root), as on
+    /// Windows; off, they are there only on "Calculate size" (issue 324, 963).
+    static var folderSizesAtDriveTop: Bool {
+        get { flag("folderSizesAtDriveTop", false) }
+        set { store(newValue, "folderSizesAtDriveTop") }
+    }
+
+    /// Folder sizes are worked out on network shares too (Windows' folder_sizes_on_network); off: only on this Mac's disks.
+    static var folderSizesOnNetwork: Bool {
+        get { flag("folderSizesOnNetwork", false) }
+        set { store(newValue, "folderSizesOnNetwork") }
+    }
+
     static var autoFolderSizes: Bool {
         get { flag("autoFolderSizes", false) }
         set { store(newValue, "autoFolderSizes") }
@@ -173,6 +283,49 @@ extension AppSettings {
 }
 
 // MARK: - sessions (Startup › Continue where you left off)
+
+/// Named sessions (workspace.rs `save_named_session`): a window's tabs saved under a name,
+/// opened again from the tab menu.
+@MainActor
+enum NamedSessions {
+    struct Saved: Codable {
+        var name: String
+        var tabs: [String]
+        var active: Int
+    }
+
+    private static let key = "namedSessions"
+
+    static var all: [Saved] {
+        get {
+            guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
+            return (try? JSONDecoder().decode([Saved].self, from: data)) ?? []
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) { UserDefaults.standard.set(data, forKey: key) }
+        }
+    }
+
+    /// Saves (or replaces) a session of this name.
+    static func save(_ s: Saved) {
+        var list = all.filter { $0.name != s.name }
+        list.append(s)
+        all = list
+    }
+
+    static func delete(_ name: String) { all = all.filter { $0.name != name } }
+}
+
+extension AppSettings {
+    /// A session opened from the tab menu takes this window's tabs instead of a new window.
+    static var sessionsInThisWindow: Bool {
+        get { UserDefaults.standard.bool(forKey: "sessionsInThisWindow") }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "sessionsInThisWindow")
+            NotificationCenter.default.post(name: .rfSettingsChanged, object: nil, userInfo: ["key": "sessionsInThisWindow"])
+        }
+    }
+}
 
 /// The windows and their tabs, saved as they change and read at the next start.
 @MainActor

@@ -14,8 +14,8 @@ use crate::folder_view::{FolderView, GridStyle, ViewMode};
 use crate::t;
 use crate::theme::{self, Palette};
 
-const WIDTH: f32 = 436.;
-const STOPS: usize = 5;
+/// (six layout tiles of 68 px since Photos came: the five of 76 px did not leave room for a sixth)
+const WIDTH: f32 = 476.;
 
 pub fn open(view: WeakEntity<FolderView>, dual: bool, shelf: bool, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
     let owner = window.window_handle();
@@ -25,7 +25,8 @@ pub fn open(view: WeakEntity<FolderView>, dual: bool, shelf: bool, pos: Point<Pi
         let Some(v) = view.upgrade() else { return div().into_any_element() };
         render(&v, owner, dual.clone(), shelf.clone(), p, window, cx)
     });
-    crate::flyout::toggle("layout", pos, WIDTH, body, window, cx);
+    let explorer_style = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+    crate::flyout::toggle("layout", pos, WIDTH, body, explorer_style, window, cx);
 }
 
 fn section(p: &Palette, title: &str) -> Div {
@@ -37,9 +38,9 @@ fn divider(p: &Palette) -> Div {
 }
 
 fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, shelf: Rc<Cell<bool>>, p: &Palette, _window: &mut Window, cx: &mut App) -> AnyElement {
-    let (mode, style, size, hidden) = {
+    let (mode, style, size, hidden, compared) = {
         let r = v.read(cx);
-        (r.view_mode, r.grid_style, r.layout_size(), r.filter.show_hidden)
+        (r.view_mode, r.grid_style, r.layout_size(), r.filter.show_hidden, r.is_compared())
     };
     let s = cx.global::<crate::settings::Settings>().clone();
     let weak = v.downgrade();
@@ -50,7 +51,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         let w = weak.clone();
         v_flex()
             .id(id)
-            .w(px(76.))
+            .w(px(68.))
             .h(px(68.))
             .gap_1()
             .items_center()
@@ -74,17 +75,19 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .child(tile("lt-list", L::TextAlignJustify, t!("Liste"), ViewMode::Grid, GridStyle::List))
         .child(tile("lt-cards", L::LayoutList, t!("Kartlar"), ViewMode::Grid, GridStyle::Cards))
         .child(tile("lt-grid", L::LayoutGrid, t!("Izgara"), ViewMode::Grid, GridStyle::Tiles))
-        .child(tile("lt-cols", L::Columns3, t!("Sütunlar"), ViewMode::Columns, GridStyle::Tiles));
+        .child(tile("lt-cols", L::Columns3, t!("Sütunlar"), ViewMode::Columns, GridStyle::Tiles))
+        .child(tile("lt-photos", L::Images, t!("Fotoğraflar"), ViewMode::Grid, GridStyle::Photos));
 
     // ---- size slider (Details row height / grid tile size)
     let enabled = size.is_some();
+    let stops = FolderView::size_stops(mode, style) as f32;
     let cur = size.unwrap_or(1) as usize;
-    let frac = cur as f32 / (STOPS - 1) as f32;
+    let frac = cur as f32 / (stops - 1.) as f32;
     let track_color = if enabled { p.accent } else { p.text_tertiary };
-    let mut stops = h_flex().absolute().inset_0();
-    for i in 0..STOPS {
+    let mut stop_row = h_flex().absolute().inset_0();
+    for i in 0..stops as usize {
         let w = weak.clone();
-        stops = stops.child(
+        stop_row = stop_row.child(
             div()
                 .id(("lt-stop", i))
                 .flex_1()
@@ -124,9 +127,11 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 .border_color(p.border)
                 .child(div().m(px(4.)).size(px(8.)).rounded_full().bg(track_color)),
         )
-        .child(stops);
+        .child(stop_row);
     let size_icons = h_flex().mx_4().mt_1().justify_between().text_color(if enabled { p.text_secondary } else { p.text_tertiary }).children(
-        [12., 14., 16., 18., 20.].into_iter().map(|s| Icon::new(if mode == ViewMode::Details { L::Rows3 } else { L::Image }).size(px(s))),
+        [12., 14., 16., 18., 20.]
+            .into_iter()
+            .map(|s| Icon::new(if mode == ViewMode::Details { L::Rows3 } else { L::Image }).size(px(s))),
     );
 
     // ---- switches
@@ -135,10 +140,14 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
     };
     let w_hidden = weak.clone();
     let ext = s.show_extensions;
+    let thumbs = s.show_thumbnails;
     let adaptive = s.default_view == crate::settings::DefaultView::Adaptive;
     let (d, sh) = (dual.get(), shelf.get());
     let dual2 = dual.clone();
     let shelf2 = shelf.clone();
+    // the List as Explorer's: each column filled from the top, scrolled sideways (issue 170); only while the List is shown
+    let columns_first = s.list_columns_first;
+    let list_shown = mode == ViewMode::Grid && style == GridStyle::List;
 
     v_flex()
         .w_full()
@@ -164,6 +173,23 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 window.refresh();
             }),
         ))
+        // (here as well as in Settings: a switch one changes while looking at a folder, discussion 1418)
+        .child(row(
+            t!("Küçük resimler"),
+            crate::settings_view::switch("lt-thumbs", p, thumbs, move |window, cx| {
+                crate::settings::update(cx, |s| s.show_thumbnails = !thumbs);
+                window.refresh();
+            }),
+        ))
+        .when(list_shown, |d| {
+            d.child(row(
+                t!("Listeyi sütun sütun doldur"),
+                crate::settings_view::switch("lt-colfirst", p, columns_first, move |window, cx| {
+                    crate::settings::update(cx, |s| s.list_columns_first = !columns_first);
+                    window.refresh();
+                }),
+            ))
+        })
         .child(row(
             t!("Uyarlanabilir düzen"),
             crate::settings_view::switch("lt-adaptive", p, adaptive, move |window, cx| {
@@ -181,6 +207,16 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 window.refresh();
             }),
         ))
+        // (only while the tab is split: comparing is between its two panes)
+        .when(d, |el| {
+            el.child(row(
+                t!("Panelleri karşılaştır"),
+                crate::settings_view::switch("lt-compare", p, compared, move |window, cx| {
+                    let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ComparePanes), cx));
+                    window.refresh();
+                }),
+            ))
+        })
         .child(row(
             t!("Raf"),
             crate::settings_view::switch("lt-shelf", p, sh, move |window, cx| {

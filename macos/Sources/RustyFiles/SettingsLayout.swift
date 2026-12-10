@@ -11,6 +11,13 @@ extension AppSettings {
     }
 
     /// One layout and sort for every folder (on), or each folder remembers its own.
+    /// ⌘ with the wheel steps through the layouts, ⌘⇧ through the sizes of the one shown
+    /// (Windows' ctrl_wheel_layouts); off: it zooms.
+    static var wheelLayouts: Bool {
+        get { d.bool(forKey: "wheelLayouts") }
+        set { store(newValue, "wheelLayouts") }
+    }
+
     static var syncLayout: Bool {
         get { d.object(forKey: "syncLayout") == nil ? true : d.bool(forKey: "syncLayout") }
         set { store(newValue, "syncLayout") }
@@ -105,6 +112,11 @@ extension SettingsContent {
     static func layoutRows() -> [SettingsRow] {
         var rows: [SettingsRow] = [
             .card(
+                title: String(localized: "⌘+wheel changes the layout"),
+                detail: String(localized: "When on, ⌘+wheel steps through the layouts and ⌘⇧+wheel through the sizes of the one shown. When off, it zooms."),
+                icon: "mouse-pointer",
+                control: .toggle(get: { AppSettings.wheelLayouts }, set: { AppSettings.wheelLayouts = $0 })),
+            .card(
                 title: String(localized: "Same layout and sort in every folder"),
                 detail: String(localized: "Off: each folder remembers its own layout, sort and grouping."), icon: "folder-sync",
                 control: .toggle(get: { AppSettings.syncLayout }, set: { AppSettings.syncLayout = $0 })),
@@ -112,7 +124,7 @@ extension SettingsContent {
                 title: String(localized: "Default layout"),
                 detail: String(localized: "Adaptive: folders that are mostly pictures and videos open as tiles."), icon: "layout-grid",
                 control: .choice(
-                    options: [("details", String(localized: "Details")), ("tiles", String(localized: "Tiles")), ("adaptive", String(localized: "Adaptive"))],
+                    options: ViewMode.allCases.map { ($0.rawValue, $0.title) } + [("adaptive", String(localized: "Adaptive"))],
                     get: { AppSettings.adaptiveLayout ? "adaptive" : AppSettings.defaultView.rawValue },
                     set: {
                         AppSettings.adaptiveLayout = $0 == "adaptive"
@@ -199,17 +211,9 @@ enum Grouping {
 enum GitStatus {
     /// nil when the folder is not in a Git work tree.
     static func read(_ dir: URL) -> [String: String]? {
-        var d = dir
-        var root: URL?
-        while true {
-            if FileManager.default.fileExists(atPath: d.appendingPathComponent(".git").path) { root = d; break }
-            let up = d.deletingLastPathComponent()
-            if up.path == d.path { break }
-            d = up
-        }
-        guard root != nil, FileManager.default.isExecutableFile(atPath: "/usr/bin/git") else { return nil }
+        guard GitRepo.repoRoot(dir) != nil, FileManager.default.isExecutableFile(atPath: AppSettings.gitProgram) else { return nil }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.executableURL = URL(fileURLWithPath: AppSettings.gitProgram)
         p.arguments = ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", "."]
         p.currentDirectoryURL = dir
         let out = Pipe()
@@ -244,7 +248,7 @@ enum GitStatus {
 
     private static func gitPrefix(_ dir: URL) -> String {
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.executableURL = URL(fileURLWithPath: AppSettings.gitProgram)
         p.arguments = ["rev-parse", "--show-prefix"]
         p.currentDirectoryURL = dir
         let out = Pipe()

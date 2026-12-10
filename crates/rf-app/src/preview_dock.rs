@@ -27,6 +27,11 @@ const FALLBACK_CHROME_H: f32 = 190.;
 /// The content card's right margin and its two borders: the area the pane has is that much narrower than the window minus the sidebar.
 const CARD_SIDE: f32 = 10.;
 
+/// [`CARD_SIDE`], or the one border at the card's left with "Compact window" (no margin at the right).
+fn card_side() -> f32 {
+    if crate::settings::compact_window() { 1. } else { CARD_SIDE }
+}
+
 /// Drag payload of the pane's top edge.
 #[derive(Clone)]
 struct ResizePreviewBottom;
@@ -88,6 +93,8 @@ fn top_resize_handle<T: Clone + 'static>(id: &'static str, payload: T) -> impl I
         .h(px(pp::SPLITTER))
         .top(px(-pp::SPLITTER / 2.))
         .cursor_row_resize()
+        // (the press is the handle's alone, as the side pane's: issue 202)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_drag(payload, |_, _, _, cx| cx.new(|_| ResizeGhost))
 }
 
@@ -120,7 +127,7 @@ impl Workspace {
     /// `viewport_h` is read only for the bottom position (0 is fine for the right).
     pub(super) fn preview_room(&self, bottom: bool, stacked: bool, side_w: f32, viewport_h: f32) -> bool {
         if bottom {
-            pp::bottom_fits(self.viewport_w - side_w - CARD_SIDE, self.preview_dock.area_h(viewport_h), stacked)
+            pp::bottom_fits(self.viewport_w - side_w - card_side(), self.preview_dock.area_h(viewport_h), stacked)
         } else {
             pp::right_fits(self.viewport_w, side_w, self.preview_w)
         }
@@ -140,12 +147,16 @@ impl Workspace {
         if !shown {
             return None;
         }
-        let area_w = self.viewport_w - side_w - CARD_SIDE;
+        let area_w = self.viewport_w - side_w - card_side();
         let h = pp::bottom_layout(area_w, self.preview_dock.area_h(viewport_h), self.preview_dock.height, stacked).pane_h?;
+        // (not while a name is edited: see Workspace::render's side pane, issue 653)
+        let renaming = self.active_tab().read(cx).renaming.is_some();
         let target = self.active_tab().read(cx).preview_target();
         self.preview_dock.told_wide = true;
         self.preview.update(cx, |pv, cx| {
-            pv.set_target(target, cx);
+            if !renaming {
+                pv.set_target(target, cx);
+            }
             // (the top border takes one pixel of the frame)
             pv.set_wide(Some((area_w, h - 1.)), cx);
         });

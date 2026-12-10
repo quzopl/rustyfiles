@@ -248,11 +248,14 @@ fn result_of(inner: &Inner, tid: u64, r: anyhow::Result<Vec<String>>) -> Transfe
 // ------------------------------------------------------------------------------------------------------------------------- incoming
 
 /// One incoming connection: its hello says whether it is an offer or a pairing.
-pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming) -> anyhow::Result<()> {
+pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello: tokio::sync::OwnedSemaphorePermit) -> anyhow::Result<()> {
     let conn = incoming.await?;
     let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("no certificate"))?;
     let (mut ctl_send, mut ctl_recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await??;
-    let hello: Hello = proto::read_frame(&mut ctl_recv).await?;
+    // the hello within a time too (a private security report: a peer that opened a stream and sent nothing kept the connection forever)
+    let hello: Hello = tokio::time::timeout(Duration::from_secs(30), proto::read_frame(&mut ctl_recv)).await??;
+    // one of the few connections that may be waiting for their hello at once (`lib.rs`): this one is past it
+    drop(before_hello);
     if hello.proto != proto::PROTOCOL || hello.id != crate::identity::id_of(&fp) {
         conn.close(1u32.into(), b"bad hello");
         bail!("a peer sent a hello that does not match its certificate");
@@ -269,7 +272,7 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming) -> anyhow::R
             }
             Ok(())
         }
-        Purpose::Pair => pair(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &hello.name, &fp).await,
+        Purpose::Pair => pair(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &hello.name, &fp, false).await,
         Purpose::Speed => speed_serve(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &fp).await,
     }
 }
@@ -369,11 +372,11 @@ async fn receive(
     let ticker = progress_ticker(inner.clone(), tid, done.clone(), total);
     let files = items.iter().filter(|i| i.is_file()).count();
     let stages = Arc::new(stages);
+    let sizes: Arc<Vec<u64>> = Arc::new(items.iter().map(|i| i.size).collect());
     let mut tasks = Vec::new();
     for _ in 0..files {
         let mut stream = conn.accept_uni().await?;
-        let (stages, done) = (stages.clone(), done.clone());
-        let sizes: Vec<u64> = items.iter().map(|i| i.size).collect();
+        let (stages, sizes, done) = (stages.clone(), sizes.clone(), done.clone());
         tasks.push(tokio::spawn(async move {
             let header: FileHeader = proto::read_frame(&mut stream).await?;
             let index = header.index as usize;
@@ -432,10 +435,11 @@ async fn receive(
     let mut got_hashes = std::collections::HashMap::new();
     for t in tasks {
         let (index, hash) = t.await??;
-        got_hashes.insert(index, hash);
+        anyhow::ensure!(got_hashes.insert(index, hash).is_none(), "duplicate file index {index}");
     }
     ticker.store(true, Ordering::Relaxed);
     let Done { hashes } = proto::read_frame(ctl_recv).await?;
+    anyhow::ensure!(hashes.len() == items.len(), "hash count mismatch");
     // every file is checked; a damaged one is thrown away, so the next attempt sends it again instead of going on from its end
     let mut failure = None;
     for (index, item) in items.iter().enumerate() {
@@ -447,8 +451,11 @@ async fn receive(
         if !item.is_file() {
             continue;
         }
-        let want = hashes.get(index).cloned().unwrap_or_default();
-        let got = got_hashes.get(&index).cloned().unwrap_or_default();
+        let want = &hashes[index];
+        let Some(got) = got_hashes.get(&index) else {
+            failure = Some(format!("{} missing", item.path));
+            continue;
+        };
         if got != want {
             let _ = tokio::fs::remove_file(stage).await;
             failure = Some(format!("{} arrived damaged", item.path));
@@ -459,9 +466,10 @@ async fn receive(
     // links last: none exists while files are written, so no file can be written through one
     let mut tops: Vec<String> = Vec::new();
     if failure.is_none() {
+        let links: std::collections::HashSet<&str> = items.iter().filter(|i| i.link.is_some()).map(|i| i.path.as_str()).collect();
         for (index, item) in items.iter().enumerate() {
             if let Some(to) = &item.link {
-                make_link(&stages[index], to, &item.path);
+                make_link(&stages[index], to, &item.path, &links);
             }
         }
         // then each top-level item takes its real name (a fresh one, if something took it meanwhile)
@@ -566,8 +574,8 @@ fn keep_attributes(target: &Path, item: &Item) {
 
 /// Makes a received symbolic link, when its target stays inside the item it came with (a bundle's own links do); one that points
 /// elsewhere, or absolutely, is left out. On Windows links are left out (making one needs a privilege most users don't have).
-fn make_link(target: &Path, to: &str, rel: &str) {
-    if !link_stays_inside(rel, to) {
+fn make_link(target: &Path, to: &str, rel: &str, links: &std::collections::HashSet<&str>) {
+    if !link_stays_inside_of(rel, to, links) {
         log::warn!("nearby: the link {rel} -> {to} points outside what was sent; left out");
         return;
     }
@@ -586,7 +594,15 @@ fn make_link(target: &Path, to: &str, rel: &str) {
 
 /// Whether a link at `rel` (a path of the offer) pointing at `to` lands inside the top-level item it came with. A link sent on its
 /// own (at the top level) never does: its target is outside what was sent.
+#[cfg(test)]
 pub fn link_stays_inside(rel: &str, to: &str) -> bool {
+    link_stays_inside_of(rel, to, &std::collections::HashSet::new())
+}
+
+/// [`link_stays_inside`], with the paths of the transfer's other links (`links`): a target that goes THROUGH one of them is refused.
+/// The check is on the text, and a link on the way can lead anywhere, so `a/link/../..` was let through although it resolved outside
+/// (a private security report; macOS only, links are not made on Windows).
+pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashSet<&str>) -> bool {
     if to.is_empty() || to.starts_with('/') || to.contains([':', '\\']) {
         return false;
     }
@@ -595,16 +611,26 @@ pub fn link_stays_inside(rel: &str, to: &str) -> bool {
     if at.is_empty() {
         return false;
     }
-    for part in to.split('/') {
-        match part {
-            "" | "." => {}
+    let parts: Vec<&str> = to.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    for (i, part) in parts.iter().enumerate() {
+        match *part {
             ".." => {
                 if at.len() <= 1 {
                     return false;
                 }
                 at.pop();
             }
-            p => at.push(p),
+            p => {
+                at.push(p);
+                // (a link on the way, not the last part: what lies after it is not where the text says;
+                // case-insensitive match for APFS/HFS+ on macOS)
+                if i + 1 < parts.len() {
+                    let joined = at.join("/").to_lowercase();
+                    if links.iter().any(|l| l.to_lowercase() == joined) {
+                        return false;
+                    }
+                }
+            }
         }
     }
     true
@@ -821,7 +847,7 @@ pub async fn pair_with(inner: Arc<Inner>, addrs: Vec<SocketAddr>, peer_id: Strin
         let (mut send, mut recv) = conn.open_bi().await?;
         let hello = Hello { proto: proto::PROTOCOL, id: inner.me.id.clone(), name: inner.cfg.name.clone(), os: inner.cfg.os.clone(), purpose: Purpose::Pair };
         proto::write_frame(&mut send, &hello).await?;
-        pair(&inner, &conn, &mut send, &mut recv, &peer_id, &peer_name, &fp).await
+        pair(&inner, &conn, &mut send, &mut recv, &peer_id, &peer_name, &fp, true).await
     }
     .await;
     if let Err(e) = r {
@@ -831,15 +857,43 @@ pub async fn pair_with(inner: Arc<Inner>, addrs: Vec<SocketAddr>, peer_id: Strin
 }
 
 /// Both sides of a pairing run this: show the code, wait for this side's user, tell the other side, hear its answer; both yes: trusted.
-async fn pair(inner: &Arc<Inner>, conn: &quinn::Connection, send: &mut quinn::SendStream, recv: &mut quinn::RecvStream, peer_id: &str, peer_name: &str, fp: &str) -> anyhow::Result<()> {
+/// `outgoing`: this side opened the connection. When both devices started pairing at once, the one both pick goes on and the other
+/// steps back without a word to the user ([`crate::crossing_winner`]).
+#[allow(clippy::too_many_arguments)]
+async fn pair(
+    inner: &Arc<Inner>,
+    conn: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    peer_id: &str,
+    peer_name: &str,
+    fp: &str,
+    outgoing: bool,
+) -> anyhow::Result<()> {
     if inner.visibility() == Visibility::Off {
         conn.close(2u32.into(), b"not visible");
         bail!("not visible");
     }
     let code = crate::tls::pairing_code(conn).ok_or_else(|| anyhow!("no pairing code"))?;
-    let rx = inner.ask_pairing(peer_id);
+    let Some((ticket, rx)) = inner.ask_pairing(peer_id, outgoing) else {
+        log::info!("nearby: pairing with {peer_id} started both ways at once; the other one goes on");
+        conn.close(3u32.into(), b"pairing crossed");
+        return Ok(());
+    };
     inner.listener.pairing_code(peer_id.to_string(), code);
-    let mine = tokio::time::timeout(DECISION, rx).await.ok().and_then(|r| r.ok()).unwrap_or(false);
+    let mine = match tokio::time::timeout(DECISION, rx).await {
+        Ok(Ok(yes)) => yes,
+        // another pairing with the device took this one's place: it asks the user now
+        Ok(Err(_)) => {
+            log::info!("nearby: pairing with {peer_id} gave way to another one");
+            conn.close(3u32.into(), b"pairing crossed");
+            return Ok(());
+        }
+        Err(_) => {
+            inner.end_pairing(peer_id, ticket);
+            false
+        }
+    };
     proto::write_frame(send, &PairConfirm { ok: mine }).await?;
     let theirs: PairConfirm = tokio::time::timeout(DECISION, proto::read_frame(recv)).await.map_err(|_| anyhow!("no answer"))??;
     let _ = send.finish();
@@ -901,5 +955,11 @@ mod tests {
         assert!(!link_stays_inside("lonely-link", "target"));
         assert!(!link_stays_inside("App.app/x", "/etc/passwd"));
         assert!(!link_stays_inside("App.app/x", "C:/Windows"));
+        // a private security report: through another link of the same transfer, then up
+        let links: std::collections::HashSet<&str> = ["App.app/a/l"].into_iter().collect();
+        assert!(!link_stays_inside_of("App.app/x", "a/l/../../y", &links), "through the link a/l");
+        assert!(!link_stays_inside_of("App.app/x", "a/L/../../y", &links), "case-variant through the link a/l");
+        assert!(link_stays_inside_of("App.app/x", "a/l", &links), "a link to the link itself is fine");
+        assert!(link_stays_inside_of("App.app/x", "a/m/../y", &links), "another folder on the way is fine");
     }
 }

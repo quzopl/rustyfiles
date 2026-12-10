@@ -72,6 +72,7 @@ mod lens;
 mod luma;
 mod rest;
 mod retry;
+mod reveal;
 mod spring;
 #[cfg(test)]
 mod lens_tests;
@@ -94,6 +95,8 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowDisplayAffinity, GetWindowThreadProcessId, IsWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
+
+pub use reveal::{RevealGuard, reveal_for_capture};
 
 /// What a window's glass is doing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,6 +208,49 @@ impl GlassOptions {
     }
 }
 
+/// Per-frame shader modifiers for a glass window that always run on the cheap path (no screen re-capture or blur pyramid rebuild):
+/// per-edge rim intensity (e.g. borderless full-width bar) and an optional progressive clip rectangle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassEffects {
+    /// Per-edge rim/border intensity `[left, top, right, bottom]` in `0.0..=1.0` (default `[1.0; 4]`; `[0.0; 4]` = completely borderless).
+    pub rim_edges: [f32; 4],
+    /// Optional window-local clip rectangle `[x0, y0, x1, y1]` in device px (`None` = unclipped; `x1 <= x0` clips everything out).
+    pub clip_rect: Option<[f32; 4]>,
+    /// Overall opacity multiplier in 0.0..=1.0 (default 1.0, leaving existing glass unchanged).
+    pub opacity: f32,
+    /// Acrylic frosted-blur intensity in `0.0..=1.0` (default `0.0`: regular HyperGlass unchanged; `1.0`: deep creamy Acrylic blur,
+    /// muted saturation, smoky/frost tint, and subtle micro-grain for `Style::Blur`, issue 1065).
+    pub acrylic: f32,
+    /// Underlying `Style::Blur` Acrylic bar blend in `0.0..=1.0` (default `0.0`: disabled, bit-for-bit unchanged).
+    /// Set on floating Dock islands above `Style::Blur` so their glass refracts and inherits the excluded Blur bar's frosted tone (issue 1065).
+    pub blur_under: f32,
+    /// Tone of the underlying `Style::Blur` bar in `0.0..=1.0` (`1.0` = dark Acrylic, `0.0` = light Acrylic; default `0.0`).
+    /// Canonicalized to `0.0` when `blur_under == 0.0` so `Presented` equality never triggers redundant redraws.
+    pub blur_under_dark: f32,
+}
+
+impl Default for GlassEffects {
+    fn default() -> Self {
+        Self { rim_edges: [1.0; 4], clip_rect: None, opacity: 1.0, acrylic: 0.0, blur_under: 0.0, blur_under_dark: 0.0 }
+    }
+}
+
+impl GlassEffects {
+    pub fn sanitized(self) -> Self {
+        let rim_edges = self.rim_edges.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 });
+        let clip_rect = self.clip_rect.filter(|c| c.iter().all(|v| v.is_finite())).map(|c| [c[0].max(0.0), c[1].max(0.0), c[2].max(0.0), c[3].max(0.0)]);
+        let opacity = if self.opacity.is_finite() { self.opacity.clamp(0.0, 1.0) } else { 1.0 };
+        let acrylic = if self.acrylic.is_finite() { self.acrylic.clamp(0.0, 1.0) } else { 0.0 };
+        let blur_under = if self.blur_under.is_finite() { self.blur_under.clamp(0.0, 1.0) } else { 0.0 };
+        let blur_under_dark = if blur_under > 0.0 && self.blur_under_dark.is_finite() {
+            self.blur_under_dark.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self { rim_edges, clip_rect, opacity, acrylic, blur_under, blur_under_dark }
+    }
+}
+
 /// How the engine keeps its own windows out of the picture it bends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureMode {
@@ -299,6 +345,7 @@ pub struct LensSpec {
 pub(crate) enum Cmd {
     Attach { hwnd: isize, opts: GlassOptions },
     SetOptions { hwnd: isize, opts: GlassOptions },
+    SetEffects { hwnd: isize, effects: GlassEffects },
     SetDark { hwnd: isize, dark: bool },
     Detach { hwnd: isize },
     /// The registry of extra windows changed (see [`exclude_from_capture`]).
@@ -314,6 +361,10 @@ pub(crate) enum Cmd {
     /// A popup menu opened somewhere (the watch thread's event): the windows of other processes are looked at now and not at the
     /// scan's next turn, so that the menu is out of the capture before it has stood in the glass for long.
     ScanNow,
+    /// Cross-process snip reveal started: pause drawing on the command channel and lift `WDA_EXCLUDEFROMCAPTURE` during `BitBlt`.
+    RevealStart,
+    /// Cross-process snip reveal ended: restore `WDA_EXCLUDEFROMCAPTURE`, flush DWM, and resume capture.
+    RevealEnd,
 }
 
 impl Cmd {
@@ -322,6 +373,7 @@ impl Cmd {
         match self {
             Cmd::Attach { .. } => "attach",
             Cmd::SetOptions { .. } => "set_options",
+            Cmd::SetEffects { .. } => "set_effects",
             Cmd::SetDark { .. } => "set_dark",
             Cmd::Detach { .. } => "detach",
             Cmd::ExtrasChanged => "extras",
@@ -330,6 +382,8 @@ impl Cmd {
             Cmd::Freezable { .. } => "freezable",
             Cmd::CareChanged => "care",
             Cmd::ScanNow => "scan",
+            Cmd::RevealStart => "reveal_start",
+            Cmd::RevealEnd => "reveal_end",
         }
     }
 }
@@ -339,6 +393,8 @@ static STATES: LazyLock<Mutex<HashMap<isize, GlassState>>> = LazyLock::new(|| Mu
 /// The mean brightness (0 to 1) of the backdrop under each window's glass, as of its last draw that looked at the backdrop. Written by
 /// the engine thread from the bytes the loop guard reads back anyway; read by the app through [`backdrop_luma`].
 static LUMAS: LazyLock<Mutex<HashMap<isize, f32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Per-window count of presented swap-chain frames, incremented after each Present so callers can synchronize handoffs with a real frame.
+static PRESENT_SEQS: Mutex<BTreeMap<isize, u64>> = Mutex::new(BTreeMap::new());
 /// A window's own cap on the width of the glass's rim band (CSS px), for a small panel that wants a thin edge. Set by the app before
 /// it attaches the window, read by the engine at every draw, forgotten when the window's glass is detached.
 static RIM_CAPS: Mutex<BTreeMap<isize, f32>> = Mutex::new(BTreeMap::new());
@@ -349,6 +405,16 @@ static ENGINE: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 static LENSES_SENT: Mutex<BTreeMap<(isize, u8), LensSpec>> = Mutex::new(BTreeMap::new());
 /// The look of the glass, one value for the whole process: the engine reads it at every draw, so a window attached later has it too.
 static LOOK: Mutex<LookParams> = Mutex::new(LookParams::DEFAULT);
+/// True while `CaptureMode::Affinity` has temporarily lifted `WDA_EXCLUDEFROMCAPTURE` for Rustyfiles's own snip capture.
+static REVEALING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_revealing() -> bool {
+    REVEALING.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_revealing(on: bool) {
+    REVEALING.store(on, Ordering::Release);
+}
 /// The setting "freeze the glass while not in front" (see [`set_freeze_when_behind`]).
 static FREEZE_BEHIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Other windows of ours (menus, flyouts, the Properties window, the preview pane's host) that asked to stay out of the screen capture.
@@ -383,6 +449,22 @@ pub(crate) fn rim_cap(hwnd: isize) -> Option<f32> {
 
 fn lumas() -> std::sync::MutexGuard<'static, HashMap<isize, f32>> {
     LUMAS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn present_seqs() -> std::sync::MutexGuard<'static, BTreeMap<isize, u64>> {
+    PRESENT_SEQS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Number of frames presented on `hwnd`'s glass swap chain since attach (`0` if absent or not yet presented).
+pub fn present_seq(hwnd: isize) -> u64 {
+    present_seqs().get(&hwnd).copied().unwrap_or(0)
+}
+
+/// Engine side: records that a glass frame was just presented on `hwnd`.
+pub(super) fn bump_present_seq(hwnd: isize) {
+    let mut seqs = present_seqs();
+    let seq = seqs.entry(hwnd).or_insert(0);
+    *seq = seq.wrapping_add(1);
 }
 
 fn engine() -> std::sync::MutexGuard<'static, Option<Sender<Cmd>>> {
@@ -502,6 +584,7 @@ pub(crate) fn set_state(hwnd: isize, st: GlassState) {
 pub(crate) fn forget(hwnd: isize) {
     states().remove(&hwnd);
     lumas().remove(&hwnd);
+    present_seqs().remove(&hwnd);
     forget_lenses(hwnd);
 }
 
@@ -584,13 +667,14 @@ pub fn attach_with(hwnd: isize, opts: GlassOptions) -> bool {
             return true;
         }
     }
-    let affinity = capture_mode() == CaptureMode::Affinity;
+    let affinity = capture_mode() == CaptureMode::Affinity && !is_revealing();
     if affinity && let Err(e) = set_affinity(hwnd, true) {
         return fail_now(format!("the window cannot be excluded from screen capture: {e}"));
     }
     let first = !any_active();
     forget_lenses(hwnd);
     lumas().remove(&hwnd);
+    present_seqs().remove(&hwnd);
     states().insert(hwnd, GlassState::Starting);
     // the other processes of ours find this window by the mark and leave it out of their pictures when it is above one of theirs
     crossproc::mark(hwnd, true);
@@ -622,11 +706,20 @@ pub fn set_options(hwnd: isize, opts: GlassOptions) {
     }
 }
 
+/// Updates per-edge rim intensity and/or clip rectangle on an attached glass window on the cheap animation path
+/// (one constant buffer update and draw, no screen re-capture or blur pyramid rebuild).
+pub fn set_effects(hwnd: isize, effects: GlassEffects) {
+    if matches!(states().get(&hwnd), Some(GlassState::Starting | GlassState::Running)) {
+        send_if_running(Cmd::SetEffects { hwnd, effects: effects.sanitized() });
+    }
+}
+
 /// Takes the glass off a window and clears its entry (also a failed one). Does nothing for a window that has none, so it can be called
 /// any number of times.
 pub fn detach(hwnd: isize) {
     let had = states().remove(&hwnd).is_some();
     lumas().remove(&hwnd);
+    present_seqs().remove(&hwnd);
     crossproc::mark(hwnd, false);
     set_rim_cap(hwnd, None);
     forget_lenses(hwnd);
@@ -783,7 +876,7 @@ pub fn exclude_from_capture(hwnd: isize, on: bool) {
         // not chosen yet: the engine reads the registry when it chooses
         CaptureMode::Off => {}
         CaptureMode::Affinity => {
-            if let Err(e) = set_affinity(hwnd, on) {
+            if (!on || !is_revealing()) && let Err(e) = set_affinity(hwnd, on) {
                 log::debug!("glass: display affinity of {hwnd:#x} not changed: {e}");
             }
         }

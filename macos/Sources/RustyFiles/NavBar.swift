@@ -15,6 +15,10 @@ final class BreadcrumbView: HoverView {
     var onHome: (() -> Void)?
     /// A click on empty space: the pill turns into a text field.
     var onEmptyClick: (() -> Void)?
+    /// A middle click on a folder of the path: it opens in a new tab (issue 331).
+    var onOpenInNewTab: ((URL) -> Void)?
+    /// A right click on a folder of the path: the sidebar's menu for it (issue 331).
+    var folderMenu: ((URL) -> NSMenu?)?
 
     private enum Part {
         case home
@@ -30,7 +34,8 @@ final class BreadcrumbView: HoverView {
     static func segments(for url: URL) -> [Segment] {
         var result: [Segment] = []
         var u = url.standardizedFileURL
-        while true {
+        // (at most 256 levels: never a walk that does not end, issue 429)
+        for _ in 0..<256 {
             let isVolume = (try? u.resourceValues(forKeys: [.isVolumeKey]).isVolume) ?? false
             if isVolume || u.path == "/" {
                 let name = (try? u.resourceValues(forKeys: [.volumeLocalizedNameKey]).volumeLocalizedName) ?? u.lastPathComponent
@@ -38,7 +43,10 @@ final class BreadcrumbView: HoverView {
                 break
             }
             result.append(Segment(title: FileManager.default.displayName(atPath: u.path), url: u))
-            u = u.deletingLastPathComponent()
+            // the parent by path: a URL above the root can come back as "/.." (issue 429)
+            let up = (u.path as NSString).deletingLastPathComponent
+            if up.isEmpty || up == u.path { break }
+            u = URL(fileURLWithPath: up, isDirectory: true)
         }
         return result.reversed()
     }
@@ -120,6 +128,24 @@ final class BreadcrumbView: HoverView {
         }
     }
 
+    /// The folder of the path under `event`, if it is one on disk (not Home, Settings, a search…).
+    private func folder(at event: NSEvent) -> URL? {
+        guard let (part, _) = part(at: convert(event.locationInWindow, from: nil)), case .segment(let i) = part else { return nil }
+        let url = segments[i].url
+        var dir: ObjCBool = false
+        return url.isFileURL && FileManager.default.fileExists(atPath: url.path, isDirectory: &dir) && dir.boolValue ? url : nil
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard event.buttonNumber == 2, let url = folder(at: event) else { return super.otherMouseUp(with: event) }
+        onOpenInNewTab?(url)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let url = folder(at: event) else { return nil }
+        return folderMenu?(url)
+    }
+
     /// The folders in `url` as a menu under `r` (listed off the main thread).
     private func popFolders(of url: URL?, at r: NSRect, plus earlier: [Segment]) {
         let menu = NSMenu()
@@ -177,6 +203,8 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
     var currentPath = ""
     var onSubmitPath: ((String) -> Void)?
     var onFilter: ((String) -> Void)?
+    /// Enter in the filter: the folder and every folder under it are searched.
+    var onSearch: ((String) -> Void)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -248,12 +276,20 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
             field.placeholderString = nil
             field.stringValue = currentPath
         } else {
-            field.placeholderString = String(localized: "Filter by name")
+            field.placeholderString = String(localized: "Filter by name · Enter searches subfolders")
             field.stringValue = ""
         }
         window?.makeFirstResponder(field)
         field.currentEditor()?.selectAll(nil)
         needsDisplay = true
+    }
+
+    /// The filter box opened with `text` already typed (Settings › Typing in a folder filters it).
+    func begin(filterWith text: String) {
+        if mode != .filter { begin(.filter) }
+        field.stringValue += text
+        field.currentEditor()?.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
+        onFilter?(field.stringValue)
     }
 
     /// Back to the breadcrumb (a filter is cleared).
@@ -279,8 +315,14 @@ final class OmnibarView: FlippedView, NSTextFieldDelegate {
                 end()
                 onSubmitPath?(text)
             } else {
-                // Enter in the filter moves into the list, keeping the filter.
-                window?.makeFirstResponder(nil)
+                // Enter in the filter searches the subfolders too (Location::Search)
+                let text = field.stringValue
+                guard !text.trimmingCharacters(in: .whitespaces).isEmpty else {
+                    window?.makeFirstResponder(nil)
+                    return true
+                }
+                end()
+                onSearch?(text)
             }
             return true
         case #selector(NSResponder.cancelOperation(_:)):
@@ -329,7 +371,8 @@ final class NavBarView: FlippedView {
         let right = bounds.width - 8 - 32
         statusCenter.frame = NSRect(x: right, y: (h - 32) / 2, width: 32, height: 32)
         x += 4
-        omnibar.frame = NSRect(x: x, y: (h - 36) / 2, width: max(right - 4 - 4 - x, 160), height: 36)
+        let oh: CGFloat = Metrics.compact ? 32 : 36
+        omnibar.frame = NSRect(x: x, y: (h - oh) / 2, width: max(right - 4 - 4 - x, 160), height: oh)
     }
 
     override func mouseDown(with event: NSEvent) {

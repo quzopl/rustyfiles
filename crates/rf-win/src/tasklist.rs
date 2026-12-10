@@ -3,9 +3,10 @@
 //! nothing here changes any window.
 //!
 //! A window is a task when it is visible, not cloaked by DWM (other virtual desktops, suspended
-//! UWP frames), and either has no owner and isn't a tool window, or asks for a taskbar button
-//! with `WS_EX_APPWINDOW`. Windows are grouped by their AppUserModelID, or by their program
-//! when they have none — as Explorer groups them.
+//! UWP frames), top-level (not a window another program has parented into itself), and either
+//! has no owner and isn't a tool window, or asks for a taskbar button with `WS_EX_APPWINDOW`.
+//! Windows are grouped by their AppUserModelID, or by their program when they have none — as
+//! Explorer groups them.
 
 use std::path::PathBuf;
 
@@ -13,8 +14,8 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, GA_PARENT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetDesktopWindow, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -29,6 +30,49 @@ pub struct Task {
     /// The window's AppUserModelID, when it sets one.
     pub app_id: Option<String>,
     pub minimized: bool,
+    /// How the window asks to be started again, when it says so (see [`Relaunch`]).
+    pub relaunch: Option<Relaunch>,
+}
+
+/// What a window tells the taskbar to start for it (`System.AppUserModel.RelaunchCommand` in its property store) when the program
+/// that owns the window is not the one to start: Steam's window belongs to `steamwebhelper.exe`, which does nothing started alone,
+/// and names `steam.exe` here. Windows' taskbar pins and starts this; the dock took the window's own program, so a Steam pinned from
+/// its running window never started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Relaunch {
+    pub program: PathBuf,
+    pub args: String,
+    /// `System.AppUserModel.RelaunchDisplayNameResource` when it is a plain name (not a `@file,-id` reference).
+    pub name: Option<String>,
+    /// `System.AppUserModel.RelaunchIconResource`: the icon the window asks to be shown with (file and index), when the file is there.
+    /// A browser's installed web app sets it to the app's own icon, while its program is the browser (issue 689: Gmail installed from
+    /// Chrome showed Chrome's icon on the dock).
+    pub icon: Option<(PathBuf, i32)>,
+}
+
+/// An icon resource as the shell writes it, `C:\x\app.ico` or `C:\x\app.dll,-101`: the file and the index (0 when none is given).
+pub fn icon_resource(text: &str) -> Option<(PathBuf, i32)> {
+    let t = text.trim().trim_start_matches('@');
+    let (file, index) = match t.rsplit_once(',') {
+        Some((f, i)) if i.trim().parse::<i32>().is_ok() => (f, i.trim().parse::<i32>().ok()?),
+        _ => (t, 0),
+    };
+    let file = file.trim().trim_matches('"');
+    (!file.is_empty()).then(|| (PathBuf::from(file), index))
+}
+
+/// A relaunch command line's program and arguments: the program ends with its `.exe` and may stand in quotes. `None` for a command
+/// that names no program.
+pub fn relaunch_of(command: &str, name: Option<String>) -> Option<Relaunch> {
+    let line = command.trim();
+    let end = line.to_ascii_lowercase().find(".exe")? + 4;
+    let program = line[..end].trim().trim_matches('"');
+    if program.is_empty() {
+        return None;
+    }
+    let args = line[end..].trim_start_matches('"').trim().to_string();
+    let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty() && !n.starts_with('@'));
+    Some(Relaunch { program: PathBuf::from(program), args, name, icon: None })
 }
 
 impl Task {
@@ -64,6 +108,17 @@ fn cloaked(h: HWND) -> bool {
     unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() && v != 0
 }
 
+/// Whether the window is top-level: its parent chain ends at the desktop. A program that embeds a browser view into its own window
+/// (`SetParent`, as WeChat does with its article view) leaves the view a popup by style, visible and ownerless, but no longer a window
+/// Explorer gives a taskbar button. It stops appearing in `EnumWindows` then, yet a window met during the moment it was opened is
+/// still checked through `KNOWN`: without this it stayed in the dock, a second icon of WeChat's web engine - which sometimes appeared
+/// next to WeChat and sometimes did not, depending on whether the view was seen before it was embedded.
+fn top_level(h: HWND) -> bool {
+    // GA_PARENT does not follow owners: an owned top-level window answers with the desktop too
+    let parent = unsafe { GetAncestor(h, GA_PARENT) };
+    parent.is_invalid() || parent == unsafe { GetDesktopWindow() }
+}
+
 fn title(h: HWND) -> String {
     let n = unsafe { GetWindowTextLengthW(h) };
     if n <= 0 {
@@ -93,24 +148,39 @@ pub fn process_exe_path(pid: u32) -> Option<PathBuf> {
     exe_of(pid)
 }
 
-/// The window's AppUserModelID (`System.AppUserModel.ID` in its property store).
-fn app_id_of(h: HWND) -> Option<String> {
+/// The window's AppUserModelID (`System.AppUserModel.ID` in its property store) and how it asks to be started again (a command
+/// whose program is on the disk; else none).
+fn identity_of(h: HWND) -> (Option<String>, Option<Relaunch>) {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand, PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
+    };
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
-    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
     unsafe {
-        let store: IPropertyStore = SHGetPropertyStoreForWindow(h).ok()?;
-        let v = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
-        let p = PropVariantToStringAlloc(&v).ok()?;
-        let s = p.to_string().ok();
-        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
-        s.filter(|s| !s.is_empty())
+        let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(h) else { return (None, None) };
+        let text = |key: &PROPERTYKEY| -> Option<String> {
+            let v = store.GetValue(key).ok()?;
+            let p = PropVariantToStringAlloc(&v).ok()?;
+            let s = p.to_string().ok();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+            s.filter(|s| !s.is_empty())
+        };
+        let id = text(&PKEY_AppUserModel_ID);
+        let relaunch = text(&PKEY_AppUserModel_RelaunchCommand)
+            .and_then(|c| relaunch_of(&c, text(&PKEY_AppUserModel_RelaunchDisplayNameResource)))
+            .filter(|r| r.program.is_file())
+            .map(|mut r| {
+                r.icon = text(&PKEY_AppUserModel_RelaunchIconResource).and_then(|t| icon_resource(&t)).filter(|(f, _)| f.is_file());
+                r
+            });
+        (id, relaunch)
     }
 }
 
 fn task_of(h: HWND) -> Option<Task> {
     unsafe {
-        if !IsWindowVisible(h).as_bool() {
+        if !IsWindowVisible(h).as_bool() || !top_level(h) {
             return None;
         }
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
@@ -127,8 +197,48 @@ fn task_of(h: HWND) -> Option<Task> {
         if is_helper(&title, r.right - r.left, r.bottom - r.top, minimized) {
             return None;
         }
-        Some(Task { hwnd: h.0 as isize, title, pid, exe: exe_of(pid), app_id: app_id_of(h), minimized })
+        let (app_id, relaunch) = identity_of(h);
+        Some(Task { hwnd: h.0 as isize, title, pid, exe: exe_of(pid), app_id, minimized, relaunch })
     }
+}
+
+/// The processes that show a taskbar window and run `exe` (compared without case). Unlike [`tasks`] it asks nothing of the windows
+/// themselves: no title (`GetWindowTextLengthW` sends a message to the window's thread) and no property store, only the style, the
+/// size, the cloak and the process, so a window that does not answer cannot hold it up.
+///
+/// WHY (issue 1711): the update window waits for the updated app's window with this. Through [`tasks`] one check never came back
+/// while some window did not answer, and the update window stayed on screen past its two minutes until the foreground changed.
+pub fn processes_with_task_windows(exe: &std::path::Path) -> Vec<u32> {
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(l.0 as *mut Vec<u32>) };
+        unsafe {
+            if !IsWindowVisible(h).as_bool() {
+                return BOOL(1);
+            }
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            let has_owner = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+            if !style_is_task(has_owner, ex) || cloaked(h) {
+                return BOOL(1);
+            }
+            let mut r = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut r);
+            if !IsIconic(h).as_bool() && (r.right - r.left <= 0 || r.bottom - r.top <= 0) {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != 0 && !out.contains(&pid) {
+                out.push(pid);
+            }
+        }
+        BOOL(1)
+    }
+    let mut pids: Vec<u32> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut pids as *mut Vec<u32> as isize));
+    }
+    let want = exe.to_string_lossy().to_lowercase();
+    pids.into_iter().filter(|&pid| exe_of(pid).is_some_and(|e| e.to_string_lossy().to_lowercase() == want)).collect()
 }
 
 /// The current task windows, in Z order (the active one first).
@@ -247,11 +357,14 @@ impl Drop for TaskWatch {
 
 fn classify(event: u32, c: &mut Changes) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
-        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+        EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_SHOW,
+        EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
     };
     match event {
-        EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED => c.list = true,
+        // a parent change: a window embedded into another is no longer a task (see `top_level`), and one unembedded is one again
+        EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED | EVENT_OBJECT_PARENTCHANGE => {
+            c.list = true
+        }
         EVENT_OBJECT_NAMECHANGE => c.titles = true,
         EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => c.active = true,
         _ => {}
@@ -263,8 +376,8 @@ fn classify(event: u32, c: &mut Changes) {
 pub fn watch(on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<TaskWatch> {
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-        EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+        DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_UNCLOAKED,
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
     };
     let (tx, rx): (Sender<u32>, Receiver<u32>) = std::sync::mpsc::channel();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u32>();
@@ -276,6 +389,7 @@ pub fn watch(on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<Tas
             (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE),
         ];
         let hooks: Vec<_> = ranges.iter().map(|&(a, b)| unsafe { SetWinEventHook(a, b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT) }).collect();
         let _ = ready_tx.send(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
@@ -331,7 +445,7 @@ mod tests {
 
     #[test]
     fn groups_by_app_id_then_program() {
-        let t = |pid, exe: &str, id: Option<&str>| Task { hwnd: pid as isize, title: String::new(), pid, exe: Some(PathBuf::from(exe)), app_id: id.map(String::from), minimized: false };
+        let t = |pid, exe: &str, id: Option<&str>| Task { hwnd: pid as isize, title: String::new(), pid, exe: Some(PathBuf::from(exe)), app_id: id.map(String::from), minimized: false, relaunch: None };
         let g = grouped(vec![
             t(1, r"C:\a\Chrome.exe", None),
             t(2, r"C:\b\code.exe", Some("Microsoft.VisualStudioCode")),
@@ -398,6 +512,43 @@ mod tests {
     }
 
     #[test]
+    fn a_window_parented_into_another_is_not_a_task() {
+        // WeChat embeds its article view into its main window with SetParent: the view keeps its popup style, is visible and ownerless,
+        // but Explorer gives it no button (and EnumWindows stops returning it). A window the dock saw before that must not stay one.
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, SetParent, ShowWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+        let class = crate::wide::wide("STATIC");
+        let parent_title = crate::wide::wide("rf tasklist parent");
+        let child_title = crate::wide::wide("rf tasklist child");
+        unsafe {
+            let make = |title: &[u16]| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    windows::core::PCWSTR(class.as_ptr()),
+                    windows::core::PCWSTR(title.as_ptr()),
+                    WS_OVERLAPPEDWINDOW,
+                    -4000,
+                    -4000,
+                    200,
+                    100,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let parent = make(&parent_title);
+            let child = make(&child_title);
+            let _ = ShowWindow(child, SW_SHOWNOACTIVATE);
+            assert!(task_of(child).is_some(), "a plain visible window is a task");
+            let _ = SetParent(child, Some(parent));
+            assert!(task_of(child).is_none(), "the same window embedded into another is none");
+            let _ = DestroyWindow(child);
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    #[test]
     fn lists_without_failing() {
         // whatever is open on the test machine: each listed task has a pid and is visible
         for t in tasks() {
@@ -420,10 +571,27 @@ mod helper_tests {
 
 #[cfg(test)]
 mod known_tests {
-    use super::{Task, with_known};
+    use std::path::PathBuf;
+
+    use super::{Task, relaunch_of, with_known};
+
+    #[test]
+    fn a_relaunch_command_is_a_program_and_its_arguments() {
+        let r = relaunch_of(r#""C:/Program Files (x86)/Steam/steam.exe" -foreground"#, Some("Steam".into())).unwrap();
+        assert_eq!(r.program, PathBuf::from("C:/Program Files (x86)/Steam/steam.exe"));
+        assert_eq!((r.args.as_str(), r.name.as_deref()), ("-foreground", Some("Steam")));
+        let r = relaunch_of("C:/a/b.EXE", Some("@C:/a/b.exe,-101".into())).unwrap();
+        assert_eq!((r.program, r.args.as_str(), r.name), (PathBuf::from("C:/a/b.EXE"), "", None), "a resource reference is no name");
+        assert_eq!(relaunch_of("  ", None), None);
+        assert_eq!(super::icon_resource(r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\Web Applications\x\Gmail.ico"), Some((PathBuf::from(r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\Web Applications\x\Gmail.ico"), 0)));
+        assert_eq!(super::icon_resource(r"@C:\a\app.dll,-101"), Some((PathBuf::from(r"C:\a\app.dll"), -101)));
+        assert_eq!(super::icon_resource(r"C:\a, b\x.ico"), Some((PathBuf::from(r"C:\a, b\x.ico"), 0)), "a comma in a folder name is no index");
+        assert_eq!(super::icon_resource("  "), None);
+        assert_eq!(relaunch_of("shell:AppsFolder/x", None), None, "no program named");
+    }
 
     fn task(h: isize) -> Task {
-        Task { hwnd: h, title: format!("w{h}"), pid: 1, exe: None, app_id: None, minimized: false }
+        Task { hwnd: h, title: format!("w{h}"), pid: 1, exe: None, app_id: None, minimized: false, relaunch: None }
     }
 
     #[test]

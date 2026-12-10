@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rf_shellguard::statefile::{self, ShellStateFile};
 use rf_shellguard::tbctl::{Controller, HideWorld, Status};
+use rf_shellguard::tbwork::DockEdge;
 use rf_shellguard::tbmodel::{LiveWindow, MonitorGeom, Refusal, Target};
 use crate::dock::layout::Rect;
 use rf_shellguard::win::tbwin;
@@ -117,11 +118,13 @@ struct RealWorld {
     child: Option<Child>,
     ready: Option<isize>,
     done: Option<isize>,
+    /// Whether Explorer's taskbar hides itself, as last asked, and when.
+    autohides: Option<(std::time::Instant, bool)>,
 }
 
 impl RealWorld {
     fn new(cfg: Config) -> RealWorld {
-        RealWorld { cfg, host_pid: std::process::id(), child: None, ready: None, done: None }
+        RealWorld { cfg, host_pid: std::process::id(), child: None, ready: None, done: None, autohides: None }
     }
 
     fn state_path(&self) -> PathBuf {
@@ -152,6 +155,15 @@ unsafe extern "system" fn mon_cb(hmon: HMONITOR, _dc: HDC, _r: *mut RECT, lparam
         }
     }
     BOOL(1)
+}
+
+/// Keeps the last known auto-hide state (or our persisted note at sign-in) when Explorer times out on `ABM_GETSTATE` (issue 777),
+/// so a slow Explorer never tears down secondary bands or falls back to manual work-area changes.
+fn cached_autohide(prev: Option<bool>, answer: Option<bool>, noted: bool) -> bool {
+    match answer {
+        Some(on) => on,
+        None => prev.unwrap_or(noted),
+    }
 }
 
 impl HideWorld for RealWorld {
@@ -201,6 +213,32 @@ impl HideWorld for RealWorld {
 
     fn dock_give_back_edge(&mut self) {
         crate::dock::system::give_back_edge();
+    }
+
+    fn explorer_keeps_bands(&mut self) -> bool {
+        // (a message to Explorer: asked at most twice a second, the edge is looked at more often than that)
+        let now = std::time::Instant::now();
+        if let Some((at, on)) = self.autohides
+            && now.duration_since(at) < Duration::from_millis(500)
+        {
+            return on;
+        }
+        let prev = self.autohides.map(|(_, on)| on);
+        let noted = crate::taskbar_autohide::noted(&self.cfg.state_dir).is_some();
+        let on = cached_autohide(prev, crate::taskbar_autohide::get(), noted);
+        self.autohides = Some((now, on));
+        on
+    }
+
+    fn dock_other_bands(&mut self, bands: &[(String, i32)]) {
+        crate::dock::system::set_other_bands(bands.to_vec());
+    }
+
+    fn any_fullscreen(&mut self) -> bool {
+        self.monitors().into_iter().any(|m| {
+            let [l, t, r, b] = m.rect;
+            crate::dock::fullscreen::on_monitor(Rect::new(l, t, r, b))
+        })
     }
 
     fn monitors(&mut self) -> Vec<MonitorGeom> {
@@ -347,7 +385,7 @@ pub fn install_panic_restore() {
 enum Cmd {
     Wanted(bool),
     /// The dock's band changed (`None`: it reserves none).
-    Band(Option<i32>),
+    Band(Option<i32>, DockEdge),
     /// The docks on the other monitors changed their bands (monitor device name, thickness in device px).
     OtherBands(Vec<(String, i32)>),
     /// Leave (restore what is hidden, tell the guard) and end the thread.
@@ -491,8 +529,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             ctx.guarded(|c, w| c.set_wanted(w, on));
                             sync_timer(hwnd, ctx);
                         }
-                        Cmd::Band(band) => {
-                            ctx.guarded(|c, w| c.set_band(w, band));
+                        Cmd::Band(band, edge) => {
+                            ctx.guarded(|c, w| c.set_band_on(w, band, edge));
                             sync_timer(hwnd, ctx);
                         }
                         Cmd::OtherBands(bands) => {
@@ -535,7 +573,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     TIMER_DISPLAYS => {
                         let _ = KillTimer(Some(hwnd), TIMER_DISPLAYS);
-                        ctx.guarded(|c, w| c.displays_changed(w));
+                        ctx.guarded(|c, w| c.screens_changed(w));
                         sync_timer(hwnd, ctx);
                     }
                     TIMER_WORK => {
@@ -656,11 +694,15 @@ impl TaskbarHider {
     /// Starts the thread and its window. Nothing is hidden until [`TaskbarHider::set_wanted`]`(true)`. The thread first undoes the
     /// record of a crashed earlier host, whatever the setting says.
     pub fn start(cfg: Config) -> Result<TaskbarHider, String> {
+        Self::start_on(cfg, DockEdge::Bottom)
+    }
+
+    pub fn start_on(cfg: Config, edge: DockEdge) -> Result<TaskbarHider, String> {
         install_panic_restore();
         let host_pid = std::process::id();
         let host_start = tbwin::process_start_time(host_pid).unwrap_or(0);
         let ctl = Controller::new(host_pid, host_start);
-        let ctl = if cfg.band_known { ctl.with_band(cfg.band_px) } else { ctl };
+        let ctl = if cfg.band_known { ctl.with_band_on(cfg.band_px, edge) } else { ctl };
         let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
         let status = Arc::new(Mutex::new(Status::Off));
         let ctx = Box::new(Ctx { ctl, world: RealWorld::new(cfg), rx, status: status.clone(), wanted: false, dead: false, follow_ups: 0, stopping: false });
@@ -696,7 +738,11 @@ impl TaskbarHider {
     /// force the work area follows; before, it is the wish for when it comes - and the first word the dock says is what lets the
     /// bottom edge be taken at all. Session only.
     pub fn set_band(&self, band_px: Option<i32>) {
-        self.post(Cmd::Band(band_px));
+        self.set_band_on(band_px, DockEdge::Bottom);
+    }
+
+    pub fn set_band_on(&self, band_px: Option<i32>, edge: DockEdge) {
+        self.post(Cmd::Band(band_px, edge));
     }
 
     /// The docks on the monitors that are not the primary one changed their bands: `(the monitor's device name, thickness in device px)`
@@ -866,5 +912,15 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Cmd::Wanted(true))));
         assert_eq!(*Arc::new(Mutex::new(Status::Off)).lock().expect("lock"), Status::Off);
         assert_eq!(FOLLOW_MS.len(), 2);
+    }
+
+    #[test]
+    fn autohide_timeout_keeps_previous_or_noted_state() {
+        assert!(cached_autohide(None, Some(true), false));
+        assert!(!cached_autohide(Some(true), Some(false), true));
+        assert!(cached_autohide(Some(true), None, false));
+        assert!(!cached_autohide(Some(false), None, true));
+        assert!(cached_autohide(None, None, true));
+        assert!(!cached_autohide(None, None, false));
     }
 }

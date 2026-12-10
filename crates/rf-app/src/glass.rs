@@ -212,7 +212,7 @@ const OVERLAP: Duration = Duration::from_millis(70);
 /// After the selection moved to another entry the lens is on its way there for about this long. If the entry's place changes meanwhile
 /// (a new tab is still growing to its width while the lens slides to it, the tabs beside a closed one are closing up), that is part of
 /// the same glide: the lens is given the new place to go to and keeps sliding. Without this the growing tab counted as "moving", the
-/// lens was taken off in mid-slide and came back with a jump once the tab stood still (the user: opening a tab breaks the animation).
+/// lens was taken off in mid-slide and came back with a jump once the tab stood still (opening a tab broke the animation).
 const GLIDE: Duration = Duration::from_millis(450);
 
 /// Where a slot's row was at its last paint, and when it last moved.
@@ -266,6 +266,12 @@ pub fn lens_phase(hwnd: isize, slot: u8) -> LensPhase {
 }
 
 /// The pill a moving row paints itself: the lens's shape and about its tone, without the glass.
+/// How round a list row is while the glass lens marks the selection: as round as the lens on a row of that height, so the hover
+/// behind another row has the lens's corners (it had the plain 6 px ones beside the lens's 14).
+pub fn row_radius(height: f32) -> Pixels {
+    px((height / 2.0).min(LENS_MAX_RADIUS))
+}
+
 pub fn lens_stand_in(dark: bool, height: f32) -> impl IntoElement {
     let (fill, edge) = if dark { (0.085, 0.20) } else { (0.55, 0.60) };
     div()
@@ -663,6 +669,20 @@ mod tests {
     }
 
     #[test]
+    fn the_plus_lens_is_a_circle_of_the_buttons_height_centred_on_it() {
+        use super::{LensShape, shape_spec};
+        let strip = [0.0, 0.0, 600.0, 40.0];
+        // a square 28 px button
+        let l = shape_spec(LensShape::Circle, 9, [300.0, 8.0, 28.0, 28.0], strip, 1.0).unwrap();
+        assert_eq!((l.rect, l.radius, l.clip), ([300.0, 8.0, 28.0, 28.0], 14.0, strip));
+        // a wider box: the circle keeps the height and sits in the middle
+        let l = shape_spec(LensShape::Circle, 9, [300.0, 8.0, 40.0, 28.0], strip, 2.0).unwrap();
+        assert_eq!(l.rect, [612.0, 16.0, 56.0, 56.0]);
+        assert_eq!(l.radius, 28.0, "half the (device) height: a circle");
+        assert_eq!(l.rect[2], l.rect[3]);
+    }
+
+    #[test]
     fn a_tab_lens_is_the_tab_made_taller_by_its_corner_and_clipped_by_the_strip() {
         use super::{LensShape, shape_spec};
         // a 140 x 32 tab at (50, 8) in a strip that is 40 high (so the tab ends at the strip's bottom edge)
@@ -683,20 +703,6 @@ mod tests {
         // a radius that is not a number, or a box that cannot be drawn, gives no lens
         assert!(shape_spec(LensShape::Tab { radius: f32::NAN }, 5, [0.0, 0.0, 100.0, 32.0], strip, 1.0).is_none());
         assert!(shape_spec(LensShape::Tab { radius: 8.0 }, 5, [0.0, 0.0, 0.0, 32.0], strip, 1.0).is_none());
-    }
-
-    #[test]
-    fn the_plus_lens_is_a_circle_of_the_buttons_height_centred_on_it() {
-        use super::{LensShape, shape_spec};
-        let strip = [0.0, 0.0, 600.0, 40.0];
-        // a square 28 px button
-        let l = shape_spec(LensShape::Circle, 9, [300.0, 8.0, 28.0, 28.0], strip, 1.0).unwrap();
-        assert_eq!((l.rect, l.radius, l.clip), ([300.0, 8.0, 28.0, 28.0], 14.0, strip));
-        // a wider box: the circle keeps the height and sits in the middle
-        let l = shape_spec(LensShape::Circle, 9, [300.0, 8.0, 40.0, 28.0], strip, 2.0).unwrap();
-        assert_eq!(l.rect, [612.0, 16.0, 56.0, 56.0]);
-        assert_eq!(l.radius, 28.0, "half the (device) height: a circle");
-        assert_eq!(l.rect[2], l.rect[3]);
     }
 
     #[test]

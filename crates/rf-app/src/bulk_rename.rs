@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -50,6 +50,7 @@ pub struct BulkRename {
     include_ext: bool,
     case_kind: CaseKind,
     results: Vec<Result<String, RenameError>>,
+    meta_ready: bool,
     applying: bool,
     errors: Vec<String>,
     _subs: Vec<Subscription>,
@@ -57,6 +58,16 @@ pub struct BulkRename {
 }
 
 impl EventEmitter<BulkRenameEvent> for BulkRename {}
+
+pub(crate) fn can_bulk_rename(paths: &[PathBuf]) -> bool {
+    let Some(dir) = paths.first().and_then(|p| p.parent()).filter(|d| !d.as_os_str().is_empty()) else {
+        return false;
+    };
+    paths.len() >= 2
+        && !rf_win::ftp::is_ftp(dir)
+        && !crate::archive_view::is_browsable_path_by_name(dir)
+        && paths.iter().all(|p| p.parent() == Some(dir))
+}
 
 pub fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<BulkRename>) -> BulkRename {
     BulkRename::new(paths, window, cx)
@@ -77,18 +88,11 @@ impl BulkRename {
                 .iter()
                 .zip(&names2)
                 .map(|(p, name)| {
-                    let (is_dir, ms) = std::fs::metadata(p)
-                        .map(|m| {
-                            let ms = m
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_millis() as i64)
-                                .unwrap_or(0);
-                            (m.is_dir(), ms)
-                        })
-                        .unwrap_or((false, 0));
-                    RenameItem::new(name.clone(), is_dir, ms)
+                    let ms_of = |t: std::io::Result<std::time::SystemTime>| {
+                        t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0)
+                    };
+                    let (is_dir, ms, created) = std::fs::metadata(p).map(|m| (m.is_dir(), ms_of(m.modified()), ms_of(m.created()))).unwrap_or((false, 0, 0));
+                    RenameItem::new(name.clone(), is_dir, ms).with_created(created)
                 })
                 .collect();
             let batch: HashSet<String> = names2.iter().map(|n| n.to_lowercase()).collect();
@@ -107,6 +111,7 @@ impl BulkRename {
             let _ = this.update(cx, |b, cx| {
                 b.items = items;
                 b.siblings = siblings;
+                b.meta_ready = true;
                 b.recompute(cx);
             });
         })
@@ -151,6 +156,7 @@ impl BulkRename {
             include_ext: false,
             case_kind: CaseKind::Lower,
             results: Vec::new(),
+            meta_ready: false,
             applying: false,
             errors: Vec::new(),
             _subs: subs,
@@ -192,7 +198,7 @@ impl BulkRename {
     }
 
     fn can_apply(&self) -> bool {
-        !self.applying && self.errors.is_empty() && self.conflicts() == 0 && self.changed() > 0
+        self.meta_ready && !self.applying && self.errors.is_empty() && self.conflicts() == 0 && self.changed() > 0
     }
 
     fn apply(&mut self, cx: &mut Context<Self>) {
@@ -225,7 +231,7 @@ impl BulkRename {
 }
 
 /// Executes the swap-safe plan; returns one message per failure.
-fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec<String> {
+pub(crate) fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec<String> {
     let pid = std::process::id();
     let tmp = |i: usize| {
         let mut n = 0;
@@ -258,8 +264,10 @@ fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec<String> {
             if orig_of_tmp.contains_key(&s.to) {
                 dead.insert(s.to.clone());
             } else if let Some(orig) = orig_of_tmp.get(&s.from) {
-                // moving back in failed: put the file back under its original name
-                let _ = std::fs::rename(dir.join(&s.from), dir.join(orig));
+                // moving back in failed: put the file back under its original name without replacing anything
+                if let Err(re) = rf_win::fileops::rename_no_replace(&dir.join(&s.from), &dir.join(orig)) {
+                    errors.push(format!("{orig} (kept as {}): {re}", s.from));
+                }
             }
         } else if !temp_names.contains(&s.to) {
             let from = orig_of_tmp.get(&s.from).cloned().unwrap_or_else(|| s.from.clone());
@@ -327,7 +335,7 @@ fn field(label: &'static str, input: &Entity<InputState>, p: &Palette) -> Div {
         .flex_1()
         .min_w_0()
         .child(div().text_xs().text_color(p.text_secondary).child(label))
-        .child(Input::new(input))
+        .child(crate::text_menu::input(input))
 }
 
 impl Render for BulkRename {
@@ -406,11 +414,37 @@ impl Render for BulkRename {
                         .child(div().w(px(80.)).child(field(t!("Başlangıç"), &self.start, &p)))
                         .child(div().w(px(80.)).child(field(t!("Adım"), &self.step, &p))),
                 )
+                // the parts a pattern is made of, one click each (issue 435: a number, today's date, the dates of the file)
+                .child({
+                    let mut row = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(p.text_secondary).mr_1().child(t!("Ekle:")));
+                    for (i, (label, token)) in [
+                        (t!("Sıra numarası"), "{n:02}"),
+                        (t!("Özgün ad"), "{name}"),
+                        (t!("Bugünün tarihi"), "{today}"),
+                        (t!("Oluşturma tarihi"), "{created}"),
+                        (t!("Değiştirme tarihi"), "{date}"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        row = row.child(chip(("br-ins", i), label, false, &p).on_click(cx.listener(move |this, _, window, cx| {
+                            this.pattern.update(cx, |s, cx| {
+                                // (after something, with a "_" between unless it already ends with a separator)
+                                let now = s.value().to_string();
+                                let sep = if now.is_empty() || now.ends_with(['_', '-', ' ', '.', '(', '[']) { "" } else { "_" };
+                                let v = format!("{now}{sep}{token}");
+                                s.set_value(v, window, cx);
+                            });
+                            this.recompute(cx);
+                        })));
+                    }
+                    row
+                })
                 .child(
                     div()
                         .text_xs()
                         .text_color(p.text_secondary)
-                        .child(t!("{n} sayaç ({n:03} sıfırla doldurur) · {name} özgün ad · {ext} uzantı · {date} değiştirme tarihi (YYYY-AA-GG)")),
+                        .child(t!("{n} sayaç ({n:03} sıfırla doldurur) · {name} özgün ad · {ext} uzantı · {date} değiştirme, {created} oluşturma, {today} bugünün tarihi (YYYY-AA-GG)")),
                 )
                 .into_any_element(),
             Tab::Case => {
@@ -578,5 +612,41 @@ impl Render for BulkRename {
             .child(list)
             .children(errors_box)
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{can_bulk_rename, run_plan};
+
+    #[test]
+    fn can_bulk_rename_requires_at_least_two_same_plain_parent_items() {
+        assert!(!can_bulk_rename(&[]));
+        assert!(!can_bulk_rename(&[PathBuf::from(r"C:\a\one.txt")]));
+        assert!(can_bulk_rename(&[PathBuf::from(r"C:\a\one.txt"), PathBuf::from(r"C:\a\two.txt")]));
+        assert!(!can_bulk_rename(&[PathBuf::from(r"C:\a\one.txt"), PathBuf::from(r"C:\b\two.txt")]));
+        assert!(!can_bulk_rename(&[PathBuf::from("ftp://host/a/one.txt"), PathBuf::from("ftp://host/a/two.txt")]));
+        assert!(!can_bulk_rename(&[PathBuf::from(r"C:\a\pack.zip\one.txt"), PathBuf::from(r"C:\a\pack.zip\two.txt")]));
+    }
+
+    #[test]
+    fn run_plan_rollback_preserves_files_when_swap_step_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("rf-bulkrename-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(dir.join("b.txt"), b"beta").unwrap();
+        // Hold a.txt exclusively so moving a.txt -> b.txt (and tmp -> a.txt) fails;
+        // rollback must restore b.txt from its temp file without replacing a.txt.
+        let _lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("a.txt")).unwrap();
+        let errs = run_plan(&dir, &[("a.txt".into(), "b.txt".into()), ("b.txt".into(), "a.txt".into())]);
+        drop(_lock);
+        assert!(!errs.is_empty(), "locked swap must report errors");
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"beta");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

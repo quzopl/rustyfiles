@@ -215,7 +215,7 @@ pub(crate) fn extract_resource(file: &Path, index: i32, px: u32) -> Option<Bgra>
 }
 
 /// The icon a window has set itself (or its class has), asked without ever waiting long for a window that does not answer.
-fn window_icon(hwnd: isize, px: u32) -> Option<Bgra> {
+pub(super) fn window_icon(hwnd: isize, px: u32) -> Option<Bgra> {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, HICON, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_GETICON};
     let h = HWND(hwnd as *mut _);
@@ -235,7 +235,7 @@ fn window_icon(hwnd: isize, px: u32) -> Option<Bgra> {
 }
 
 /// An `HICON` as straight-alpha BGRA at its own size. An icon without an alpha channel gets its transparency from its mask.
-pub(super) fn hicon_to_bgra(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<Bgra> {
+pub(crate) fn hicon_to_bgra(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<Bgra> {
     use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HGDIOBJ, ReleaseDC};
     use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
     unsafe {

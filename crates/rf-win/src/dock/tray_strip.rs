@@ -42,6 +42,61 @@ pub fn set_compact(on: bool) -> bool {
 pub fn cell_w() -> f32 {
     cell_width_for(COMPACT.load(std::sync::atomic::Ordering::Relaxed))
 }
+
+// Two rows (issue 34: "compact is too small on a wide screen", two rows at the normal size, as Windows 7's taller taskbar had): the
+// cells are filled column by column, the upper one first, and the strip is as wide as half its icons.
+
+/// A cell's height with two rows: the 16 px picture and 2 px above and below; two of them fit the island's 48 px with room.
+pub const CELL_H2: f32 = 20.0;
+static TWO_ROWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets two rows on or off. True when that changed something.
+pub fn set_two_rows(on: bool) -> bool {
+    TWO_ROWS.swap(on, std::sync::atomic::Ordering::Relaxed) != on
+}
+
+/// How many rows the strip has now (1 or 2).
+pub fn rows() -> usize {
+    if TWO_ROWS.load(std::sync::atomic::Ordering::Relaxed) { 2 } else { 1 }
+}
+
+/// A cell's height for `rows`, logical px.
+pub const fn cell_height_for(rows: usize) -> f32 {
+    if rows >= 2 { CELL_H2 } else { CELL }
+}
+
+/// The strip block's height for `rows`: the rows of cells (the chevron is one ordinary cell high, centred in it).
+pub const fn strip_height_for(rows: usize) -> f32 {
+    if rows >= 2 { 2.0 * CELL_H2 } else { CELL }
+}
+
+/// The strip block's height now.
+pub fn strip_h() -> f32 {
+    strip_height_for(rows())
+}
+
+/// How many columns `n` cells take in `rows` rows.
+pub const fn cols_for(n: usize, rows: usize) -> usize {
+    let r = if rows == 0 { 1 } else { rows };
+    n.div_ceil(r)
+}
+
+/// Cell `j`'s box in the strip block (logical px from the block's top left corner): column by column, the upper cell first.
+pub fn cell_box_for(j: usize, rows: usize, cell_w: f32) -> [f32; 4] {
+    let r = rows.max(1);
+    let h = cell_height_for(r);
+    [(j / r) as f32 * cell_w, (j % r) as f32 * h, cell_w, h]
+}
+
+/// Cell `j`'s box now.
+pub fn cell_box(j: usize) -> [f32; 4] {
+    cell_box_for(j, rows(), cell_w())
+}
+
+/// Where the chevron stands in the block (logical px from its left) after `visible` cells.
+pub fn chevron_x(visible: usize) -> f32 {
+    cols_for(visible, rows()) as f32 * cell_w()
+}
 /// The chevron's cell.
 pub const CHEVRON_W: f32 = 24.0;
 /// The most room the strip block (cells and chevron) may take, logical px.
@@ -60,7 +115,7 @@ pub fn strip_limit(work_width: f32) -> f32 {
 
 /// How many cells fit a block at most `limit` logical px wide (the chevron takes its cell first).
 pub fn capacity(limit: f32) -> usize {
-    ((limit - CHEVRON_W) / cell_w()).floor().max(0.0) as usize
+    ((limit - CHEVRON_W) / cell_w()).floor().max(0.0) as usize * rows()
 }
 
 /// What the strip shows: which icons are in the strip, which are in the overflow panel, whether there is a chevron.
@@ -80,7 +135,7 @@ pub struct Layout {
 impl Layout {
     /// The strip block's width, logical px: the cells and the chevron.
     pub fn block_width(&self) -> f32 {
-        self.visible.len() as f32 * cell_w() + if self.chevron { CHEVRON_W } else { 0.0 }
+        cols_for(self.visible.len(), rows()) as f32 * cell_w() + if self.chevron { CHEVRON_W } else { 0.0 }
     }
 
     /// What the strip adds to the right island's width: the block and the separator after it. Nothing without icons.
@@ -106,16 +161,18 @@ pub fn layout(all: &[usize], hidden: &[bool], limit: f32) -> Layout {
 
 /// Cell `j` of the strip, device px, screen coordinates, in an island whose visible glass is `glass`: centred in the glass's height.
 pub fn cell_rect(glass: Rect, scale: f32, j: usize) -> Rect {
-    let (cell_w, cell_h) = (px(cell_w(), scale), px(CELL, scale));
-    let left = glass.left + px(SIDE_PAD, scale) + j as i32 * cell_w;
-    let top = glass.top + (glass.height() - cell_h) / 2;
-    Rect::from_xywh(left, top, cell_w, cell_h)
+    // (each cell rounded on its own and added up, as the strip always was)
+    let r = rows();
+    let (w, h) = (px(cell_w(), scale), px(cell_height_for(r), scale));
+    let block_top = glass.top + (glass.height() - r as i32 * h) / 2;
+    Rect::from_xywh(glass.left + px(SIDE_PAD, scale) + (j / r) as i32 * w, block_top + (j % r) as i32 * h, w, h)
 }
 
-/// The chevron's cell when `visible` cells stand before it.
+/// The chevron's cell when `visible` cells stand before it: one ordinary cell high, centred in the island.
 pub fn chevron_rect(glass: Rect, scale: f32, visible: usize) -> Rect {
-    let cell = cell_rect(glass, scale, visible);
-    Rect::from_xywh(cell.left, cell.top, px(CHEVRON_W, scale), cell.height())
+    let h = px(CELL, scale);
+    let left = glass.left + px(SIDE_PAD, scale) + cols_for(visible, rows()) as i32 * px(cell_w(), scale);
+    Rect::from_xywh(left, glass.top + (glass.height() - h) / 2, px(CHEVRON_W, scale), h)
 }
 
 /// Where a dragged icon would land.
@@ -155,9 +212,20 @@ pub fn drop_target(g: &Geometry, cursor: (i32, i32)) -> DropTarget {
     }
     let cell = px(cell_w(), g.scale).max(1);
     let origin = g.glass.left + px(SIDE_PAD, g.scale);
-    let end = origin + g.visible as i32 * cell;
+    let rows = rows();
+    let end = origin + cols_for(g.visible, rows) as i32 * cell;
     if x >= g.glass.left && x < end {
-        let raw = ((x - origin) as f32 / cell as f32 + 0.5).floor().max(0.0) as usize;
+        let raw = if rows == 1 {
+            ((x - origin) as f32 / cell as f32 + 0.5).floor().max(0.0) as usize
+        } else {
+            // two rows: the cell under the pointer (its column, and the upper or lower half of the block), before it or after it by
+            // the nearer side
+            let block_top = g.glass.top + (g.glass.height() - px(strip_h(), g.scale)) / 2;
+            let col = ((x - origin).max(0) / cell) as usize;
+            let row = usize::from(y >= block_top + px(CELL_H2, g.scale));
+            let after = (x - origin).max(0) % cell > cell / 2;
+            col * rows + row + usize::from(after)
+        };
         return DropTarget::Strip(raw.min(g.visible));
     }
     if g.chevron && x >= end && x < end + px(CHEVRON_W, g.scale) {
@@ -195,7 +263,7 @@ pub fn drop_move(visible: &[usize], icon: usize, in_overflow: bool, target: Drop
         DropTarget::Overflow if in_overflow => None,
         // An icon dragged OUT of the panel and let go on the chevron is meant for the strip: it becomes the strip's last cell. Since
         // new icons start in the panel the strip is often empty, and an empty strip is only its padding wide: without this there was
-        // no place to drop the first icon (a user's report: icons could not be brought from the panel to the bar).
+        // no place to drop the first icon (icons could not be brought from the panel to the bar).
         DropTarget::Chevron if in_overflow => {
             let at = visible.len();
             Some((Dest::Strip, if cap > 0 { at.min(cap - 1) } else { at }))
@@ -207,8 +275,9 @@ pub fn drop_move(visible: &[usize], icon: usize, in_overflow: bool, target: Drop
 
 // ---------------------------------------------------------------- the overflow panel
 
-/// A cell of the panel and the picture in it, logical px.
-pub const OVF_CELL: f32 = 40.0;
+/// A cell of the panel and the picture in it, logical px. (The cell was 40: 20 px of nothing between two pictures. Too much room
+/// between the icons. At 32 the gap is 12.)
+pub const OVF_CELL: f32 = 32.0;
 pub const OVF_ICON: f32 = 20.0;
 /// Space between the panel's edge and its cells.
 pub const OVF_PAD: f32 = 8.0;
@@ -221,7 +290,7 @@ pub const OVF_EMPTY_H: f32 = 48.0;
 
 /// The size a program's tray picture is drawn at, logical px: its own pixels when they are close to the size wanted, else the size
 /// wanted. Programs give 16 px pictures (at 100 %), and the dock's size makes the place 12 to 24 px: scaled to 13.6 px such a
-/// picture is a blur (a user's report, with a picture: "does this icon look right at all?"), drawn at its own 16 px it is as sharp
+/// picture is a blur, drawn at its own 16 px it is as sharp
 /// as the program made it. A picture far from the size wanted (a 32 px one in a 14 px place) is still scaled.
 pub fn picture_size(wanted: f32, own_px: u32, scale: f32) -> f32 {
     let own = own_px as f32 / if scale > 0.0 { scale } else { 1.0 };
@@ -277,7 +346,7 @@ pub struct OvfLimits {
     /// The panel is at least this wide (0: as wide as its cells). It grows out of the right island's glass, which is as wide as
     /// the island: a panel narrower than that left the grown glass empty at one side (a user's picture: two rows of four icons at
     /// the right, nothing at the left). With this the panel has as many columns as that width holds, whatever the number of icons:
-    /// the cells keep their size and their places, and more icons make the panel HIGHER (the user: the icons' size must be fixed,
+    /// the cells keep their size and their places, and more icons make the panel HIGHER (the icons' size is fixed,
     /// the height grows with their number).
     pub min_w: f32,
 }
@@ -395,8 +464,8 @@ mod ovf_width_tests {
     #[test]
     fn a_panel_as_wide_as_its_island_has_fixed_columns_and_grows_in_height() {
         let limits = OvfLimits::for_work(2560.0, 1392.0).at_least(226.0);
-        // 226 px less the padding holds five 40 px cells
-        let cols = 5;
+        // 226 px less the padding holds six 32 px cells (210 / 32)
+        let cols = 6;
         let mut last_h = 0.0;
         for count in [1usize, 2, 3, 5, 6, 8, 11, 30] {
             let (w, h) = ovf_size_in(count, limits);
@@ -764,6 +833,19 @@ pub fn take_keyboard(hwnd: isize) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn two_rows_fill_column_by_column_and_take_half_the_width() {
+        assert_eq!(super::cols_for(5, 2), 3);
+        assert_eq!(super::cols_for(5, 1), 5);
+        assert_eq!(super::cell_box_for(0, 2, 24.0), [0.0, 0.0, 24.0, super::CELL_H2]);
+        assert_eq!(super::cell_box_for(1, 2, 24.0), [0.0, super::CELL_H2, 24.0, super::CELL_H2], "the second icon under the first");
+        assert_eq!(super::cell_box_for(2, 2, 24.0), [24.0, 0.0, 24.0, super::CELL_H2]);
+        assert_eq!(super::cell_box_for(3, 1, 18.0), [54.0, 0.0, 18.0, super::CELL]);
+        assert!(super::strip_height_for(2) <= crate::dock::layout::SIDE_HEIGHT, "two rows fit the island");
+        assert!(super::CELL_H2 >= super::ICON + 2.0);
+    }
+
     use super::*;
 
     fn ids(n: usize) -> Vec<usize> {
@@ -980,20 +1062,20 @@ mod tests {
 
     #[test]
     fn the_panels_size_follows_its_cells() {
-        assert_eq!(ovf_size(1), (2.0 * 8.0 + 40.0, 2.0 * 8.0 + 40.0));
-        assert_eq!(ovf_size(7), (16.0 + 4.0 * 40.0, 16.0 + 80.0));
+        assert_eq!(ovf_size(1), (2.0 * 8.0 + OVF_CELL, 2.0 * 8.0 + OVF_CELL));
+        assert_eq!(ovf_size(7), (16.0 + 4.0 * OVF_CELL, 16.0 + 2.0 * OVF_CELL));
         let (w, h) = ovf_size(0);
         assert!(w > 100.0 && h > 40.0, "room for the one line that explains");
     }
 
     #[test]
     fn a_cell_of_the_panel_is_found_by_its_place() {
-        assert_eq!(ovf_cell(7, 0), [8.0, 8.0, 40.0, 40.0]);
-        assert_eq!(ovf_cell(7, 4), [8.0, 48.0, 40.0, 40.0], "the second row starts again at the left");
+        assert_eq!(ovf_cell(7, 0), [8.0, 8.0, OVF_CELL, OVF_CELL]);
+        assert_eq!(ovf_cell(7, 4), [8.0, 8.0 + OVF_CELL, OVF_CELL, OVF_CELL], "the second row starts again at the left");
         assert_eq!(ovf_hit(7, 10.0, 10.0), Some(0));
-        assert_eq!(ovf_hit(7, 8.0 + 3.0 * 40.0 + 5.0, 10.0), Some(3));
-        assert_eq!(ovf_hit(7, 10.0, 55.0), Some(4));
-        assert_eq!(ovf_hit(7, 8.0 + 3.0 * 40.0 + 5.0, 55.0), None, "the last row has three cells; this is past the 7th");
+        assert_eq!(ovf_hit(7, 8.0 + 3.0 * OVF_CELL + 5.0, 10.0), Some(3));
+        assert_eq!(ovf_hit(7, 10.0, 8.0 + OVF_CELL + 7.0), Some(4));
+        assert_eq!(ovf_hit(7, 8.0 + 3.0 * OVF_CELL + 5.0, 8.0 + OVF_CELL + 7.0), None, "the last row has three cells; this is past the 7th");
         assert_eq!(ovf_hit(7, 2.0, 2.0), None, "the panel's padding");
         assert_eq!(ovf_hit(0, 10.0, 10.0), None);
     }
@@ -1004,39 +1086,39 @@ mod tests {
         let big = OvfLimits::for_work(2560.0, 1392.0);
         let g1 = ovf_grid(1, big);
         assert_eq!((g1.cols, g1.rows, g1.shown), (1, 1, 1));
-        assert_eq!(ovf_size_in(1, big), (56.0, 56.0));
+        assert_eq!(ovf_size_in(1, big), (16.0 + OVF_CELL, 16.0 + OVF_CELL));
         let g9 = ovf_grid(9, big);
         assert_eq!((g9.cols, g9.rows, g9.shown), (5, 2, 9), "5 and 4, not 6 and 3");
-        assert_eq!(ovf_size_in(9, big), (16.0 + 200.0, 16.0 + 80.0));
+        assert_eq!(ovf_size_in(9, big), (16.0 + 5.0 * OVF_CELL, 16.0 + 2.0 * OVF_CELL));
         let g30 = ovf_grid(30, big);
         assert_eq!((g30.cols, g30.rows, g30.shown), (6, 5, 30));
-        assert_eq!(ovf_size_in(30, big), (16.0 + 240.0, 16.0 + 200.0));
+        assert_eq!(ovf_size_in(30, big), (16.0 + 6.0 * OVF_CELL, 16.0 + 5.0 * OVF_CELL));
         // the cells of 30 icons fill a 6 x 5 grid, none outside the panel
         let (w, h) = ovf_size_in(30, big);
         for i in 0..30 {
             let [x, y, cw, ch] = ovf_cell_in(30, i, big);
             assert!(x >= OVF_PAD && y >= OVF_PAD && x + cw <= w - OVF_PAD && y + ch <= h - OVF_PAD, "cell {i}");
         }
-        assert_eq!(ovf_cell_in(30, 29, big), [8.0 + 5.0 * 40.0, 8.0 + 4.0 * 40.0, 40.0, 40.0]);
+        assert_eq!(ovf_cell_in(30, 29, big), [8.0 + 5.0 * OVF_CELL, 8.0 + 4.0 * OVF_CELL, OVF_CELL, OVF_CELL]);
     }
 
     #[test]
     fn a_small_screen_gets_a_wider_panel_not_a_taller_one() {
-        // a 1366 x 768 laptop at 100 % (work area 1366 x 728): three quarters of the height is 546 px = 13 rows of 40 px
+        // a 1366 x 768 laptop at 100 % (work area 1366 x 728): three quarters of the height is 546 px = 16 rows of 32 px
         let lim = OvfLimits::for_work(1366.0, 728.0);
         let g = ovf_grid(30, lim);
         assert_eq!((g.cols, g.rows, g.shown), (6, 5, 30), "30 still fit in five rows");
-        // 125 % on a 1920 x 1080 screen: work area 1536 x 854 logical, 640 px high: 15 rows
+        // 125 % on a 1920 x 1080 screen: work area 1536 x 854 logical, 640 px high: 19 rows
         let lim125 = OvfLimits::for_work(1536.0, 854.0);
-        assert_eq!(lim125.max_rows(), 15);
+        assert_eq!(lim125.max_rows(), 19);
         // far more icons than rows: wider, never past the rows the height allows
-        let tall = OvfLimits::for_work(1000.0, 400.0); // 300 px: 7 rows
+        let tall = OvfLimits::for_work(1000.0, 400.0); // 300 px: 8 rows
         let g = ovf_grid(40, tall);
         assert_eq!(g.rows, 7);
         assert_eq!(g.cols, 6, "6 columns x 7 rows hold 40");
         assert_eq!(g.shown, 40);
         let g = ovf_grid(100, tall);
-        assert_eq!((g.rows, g.cols, g.shown), (7, 15, 100));
+        assert_eq!((g.rows, g.cols, g.shown), (8, 13, 100));
     }
 
     #[test]

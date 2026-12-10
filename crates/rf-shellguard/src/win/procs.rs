@@ -120,6 +120,79 @@ fn end_process_running(pid: u32, image: &Path) -> bool {
     }
 }
 
+/// The file name of the program that owns `GetShellWindow()`, visible or not; `None` when there is no shell window.
+fn shell_window_program() -> Option<String> {
+    // SAFETY: plain queries.
+    unsafe {
+        let hwnd = GetShellWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        (pid != 0).then(|| image_name(pid)).flatten()
+    }
+}
+
+/// Starts Windows' `ShellAppRuntime.exe`, the host Store apps need to finish starting, which Explorer starts at sign-in.
+///
+/// WHY (issue 771): with rustyfiles as the shell, Settings, the Store and Calculator came up as white splash screens (TWinUI
+/// `0x80040900`): their process starts in its AppContainer, but the activation is finished by the shell side that ShellAppRuntime
+/// provides. It must come BEFORE the host: started after it, the frames stayed on the splash screen. `Ok(false)`: not needed
+/// (Explorer or ShellAppRuntime already own the shell window) or not there (Windows 10, older builds). It waits at most 5 s for
+/// the shell window, so a broken component never holds the sign-in up.
+pub fn start_shell_app_runtime() -> Result<bool, String> {
+    if shell_window_program().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe") || n.eq_ignore_ascii_case("ShellAppRuntime.exe")) {
+        return Ok(false);
+    }
+    let root = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let path = root.join("System32").join("ShellAppRuntime.exe");
+    if !path.is_file() {
+        return Ok(false);
+    }
+    Command::new(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if shell_window_program().is_some_and(|n| n.eq_ignore_ascii_case("ShellAppRuntime.exe")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(true)
+}
+
+/// Ends the `ShellAppRuntime.exe` that owns the shell window, if one does. Explorer does not take the desktop over while it runs:
+/// a fall-back to Explorer then started a process that ended at once, and the session stayed on a black desktop (issue 812: the
+/// guard had started ShellAppRuntime at sign-in, and the host could not start). Explorer starts its own one. Returns whether one
+/// was ended.
+pub fn end_shell_app_runtime() -> bool {
+    // SAFETY: the shell window's process is looked up, opened for ending only, ended and the handle closed.
+    unsafe {
+        let hwnd = GetShellWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || !image_name(pid).is_some_and(|n| n.eq_ignore_ascii_case("ShellAppRuntime.exe")) {
+            return false;
+        }
+        let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let ended = TerminateProcess(h, 1).is_ok();
+        if ended {
+            // (the shell window goes with the process: Explorer started right after must not find it still there)
+            let _ = WaitForSingleObject(h, 2000);
+        }
+        let _ = CloseHandle(h);
+        ended
+    }
+}
+
 /// Is `GetShellWindow()` a visible window of explorer.exe?
 fn explorer_owns_shell_window() -> bool {
     // SAFETY: plain queries.
@@ -310,6 +383,11 @@ impl Processes for RealProcesses {
         // explorer.exe would hand over to it and open a folder window. Keep waiting on the first instead.
         if self.explorer_child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
             return Ok(());
+        }
+        // the Store apps' host the guard started at sign-in holds the shell window, and Explorer would not take the desktop over
+        // (issue 812); not for a stand-in, whose runs know nothing of it
+        if self.explorer_stand_in.is_none() && end_shell_app_runtime() {
+            eprintln!("rustyfiles-shellguard: ended ShellAppRuntime, which held the shell window, so Explorer can take the desktop");
         }
         let mut cmd = Command::new(&path);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());

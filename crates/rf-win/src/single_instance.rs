@@ -1,15 +1,15 @@
 //! Single-instance plumbing: the first process owns a named mutex and serves a named pipe;
 //! later launches forward their arguments (paths) through the pipe and exit.
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, GENERIC_WRITE, GetLastError, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, GENERIC_WRITE, GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
     PIPE_WAIT, WaitNamedPipeW,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, INFINITE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject};
 use windows::core::PCWSTR;
 
 use crate::wide::wide;
@@ -46,8 +46,10 @@ pub(crate) fn names_for(app: &str) -> (String, String) {
 fn names_in_session(app: &str, session: u32) -> (String, String) {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
     // A separate settings folder (tests, portable copies) is a separate instance group:
-    // its second launch must not land in the user's everyday window.
-    let suffix = match std::env::var_os("RUSTYFILES_CONFIG_DIR") {
+    // its second launch must not land in the user's everyday window. A portable copy has its own folder without the variable
+    // (discussion 1208: started while the installed rustyfiles ran, it opened in the installed one's window).
+    let dir = std::env::var_os("RUSTYFILES_CONFIG_DIR").or_else(|| crate::portable::data_dir().map(|d| d.into_os_string()));
+    let suffix = match dir {
         Some(dir) => {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -74,6 +76,94 @@ impl Drop for InstanceGuard {
         unsafe {
             let _ = CloseHandle(self.0);
         }
+    }
+}
+
+/// A sign that another program of the bundle can see and wait on: "`what` is there now". A named mutex that the thread which made it
+/// owns for as long as it keeps this guard, so the other side learns that it is gone on a release and on the owner's death alike (a
+/// quit, a crash, a kill), without asking again and again. Made and dropped on the same thread (a mutex belongs to a thread).
+pub struct Presence(HANDLE);
+impl Drop for Presence {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn presence_name(what: &str) -> Vec<u16> {
+    wide(&format!("{}-here", names_for(what).0))
+}
+
+/// Says "`what` is there" until the guard is dropped. `None` when the sign could not be made ours.
+pub fn announce(what: &str) -> Option<Presence> {
+    let w = presence_name(what);
+    unsafe {
+        let h = CreateMutexW(None, true, PCWSTR(w.as_ptr())).ok()?;
+        // (it was there already: a waiter of the last one holds it for a moment before letting go; ours once that is done)
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let got = WaitForSingleObject(h, 1000);
+            if got != WAIT_OBJECT_0 && got != WAIT_ABANDONED {
+                let _ = CloseHandle(h);
+                return None;
+            }
+        }
+        Some(Presence(h))
+    }
+}
+
+/// Is `what` announced (see [`announce`]) at this moment?
+pub fn is_announced(what: &str) -> bool {
+    let w = presence_name(what);
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(w.as_ptr())) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// The instance of `app` runs with higher rights than this process (it was started as administrator, this one was not): its mutex
+/// is there but this process may not open it, and its pipe refuses this process as well. Such a launch used to run as a second first
+/// instance and leave its main process and DirectLook behind (issue 1732).
+pub fn runs_elevated_elsewhere(app: &str) -> bool {
+    let (mutex_name, _) = names_for(app);
+    let w = wide(&mutex_name);
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(w.as_ptr())) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                false
+            }
+            Err(e) => e.code() == windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
+}
+
+/// A plain Windows message box with an OK button: for the few words said before any window of the app exists.
+pub fn notice(title: &str, text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+    let (t, x) = (wide(title), wide(text));
+    unsafe {
+        let _ = MessageBoxW(None, PCWSTR(x.as_ptr()), PCWSTR(t.as_ptr()), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+/// Blocks until the announcement of `what` is taken back or its owner is gone. `false` at once when nothing is announced.
+pub fn wait_until_gone(what: &str) -> bool {
+    let w = presence_name(what);
+    unsafe {
+        let Ok(h) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(w.as_ptr())) else { return false };
+        let got = WaitForSingleObject(h, INFINITE);
+        if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED {
+            let _ = ReleaseMutex(h);
+        }
+        let _ = CloseHandle(h);
+        true
     }
 }
 
@@ -172,8 +262,30 @@ pub fn serve_app(app: &str, on_message: impl Fn(String) + Send + Sync + 'static)
         .name("rf-instance-pipe".into())
         .spawn(move || {
             let w = wide(&pipe_name);
-            let make = || unsafe { CreateNamedPipeW(PCWSTR(w.as_ptr()), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 0, 64 * 1024, 0, None) };
-            let mut listening = make();
+            let make = |first: bool| unsafe {
+                let access = if first { PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE } else { PIPE_ACCESS_INBOUND };
+                CreateNamedPipeW(
+                    PCWSTR(w.as_ptr()),
+                    access,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_UNLIMITED_INSTANCES,
+                    0,
+                    64 * 1024,
+                    0,
+                    None,
+                )
+            };
+            let mut listening = make(true);
+            // (the first instance is refused while a pipe of this name still exists: a copy that just ended, on a restart or an
+            // update, can hold its pipe for a moment after its mutex is free. Waiting it out keeps this copy reachable; giving up
+            // at once would leave it with no pipe for the rest of its life, so every later start would open a new copy.)
+            for _ in 0..30 {
+                if !listening.is_invalid() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                listening = make(true);
+            }
             loop {
                 let pipe = listening;
                 if pipe.is_invalid() {
@@ -185,7 +297,7 @@ pub fn serve_app(app: &str, on_message: impl Fn(String) + Send + Sync + 'static)
                 }
                 // The NEXT instance is made before this client is served: while this one is read and closed there is always a pipe
                 // of this name (busy for a moment, which a sender waits out; never gone, which a sender takes for "nobody there").
-                listening = make();
+                listening = make(false);
                 // Read each client on its own thread so a stalled client can't block the next one.
                 let raw = pipe.0 as isize;
                 let cb = on_message.clone();
@@ -298,5 +410,47 @@ mod app_tests {
             }
         }
         assert_eq!(got, 200);
+    }
+
+    #[test]
+    fn a_presence_is_seen_and_its_end_is_waited_for() {
+        let what = format!("rf-test-here-{}", std::process::id());
+        assert!(!is_announced(&what));
+        assert!(!wait_until_gone(&what), "nothing announced: no wait");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (up, is_up) = std::sync::mpsc::channel::<()>();
+        // (a mutex belongs to its thread: the owner is a thread of its own, as the app's main thread is)
+        let owner = {
+            let what = what.clone();
+            std::thread::spawn(move || {
+                let here = announce(&what).expect("announced");
+                up.send(()).unwrap();
+                wait.recv().unwrap();
+                drop(here);
+            })
+        };
+        is_up.recv().unwrap();
+        assert!(is_announced(&what));
+        let waiter = {
+            let what = what.clone();
+            std::thread::spawn(move || {
+                let t = std::time::Instant::now();
+                assert!(wait_until_gone(&what));
+                t.elapsed()
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!waiter.is_finished(), "it waits while the owner keeps the sign");
+        go.send(()).unwrap();
+        owner.join().unwrap();
+        assert!(waiter.join().unwrap() >= std::time::Duration::from_millis(100));
+        assert!(!is_announced(&what));
+        // an owner that dies without taking the sign back is an end too
+        let dies = {
+            let what = what.clone();
+            std::thread::spawn(move || std::mem::forget(announce(&what).expect("announced again")))
+        };
+        dies.join().unwrap();
+        assert!(wait_until_gone(&what));
     }
 }

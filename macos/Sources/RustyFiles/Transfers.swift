@@ -38,6 +38,18 @@ enum FileOp: Sendable {
             return .group(inverses.reversed())
         }
     }
+
+    /// Folders whose listings change when this operation runs.
+    var affectedFolders: [URL] {
+        switch self {
+        case .moves(let pairs):
+            pairs.flatMap { [$0.from.deletingLastPathComponent(), $0.to.deletingLastPathComponent()] }
+        case .trash(let urls):
+            urls.map { $0.deletingLastPathComponent() }
+        case .group(let ops):
+            ops.flatMap(\.affectedFolders)
+        }
+    }
 }
 
 /// Undo and redo for the file operations of every window (⌘Z / ⇧⌘Z; the Windows app's
@@ -66,6 +78,7 @@ final class FileUndo: NSObject {
             // registered while undoing, this becomes the redo (and the other way round)
             manager.registerUndo(withTarget: self) { me in me.run(inverse, title: title) }
             manager.setActionName(title)
+            FileOps.notifyChanged(op.affectedFolders + inverse.affectedFolders)
         } catch {
             NSAlert(error: error).runModal()
         }
@@ -108,12 +121,36 @@ enum ConflictDialog {
 /// Stop. Same-volume moves are renames; copies on APFS are clones where they can be (as
 /// Finder does them: instant, no extra space). Runs off the main thread.
 final class Transfer: @unchecked Sendable {
+    /// The items being written by a copy or a move right now (their paths): they are not
+    /// renamed meanwhile, or the copy would go on under the old name (Windows issue 297).
+    private static let arrivingLock = NSLock()
+    nonisolated(unsafe) private static var arriving: Set<String> = []
+
+    static func stillArriving(_ url: URL) -> Bool {
+        arrivingLock.lock()
+        defer { arrivingLock.unlock() }
+        return arriving.contains(url.standardizedFileURL.path)
+    }
+
+    private static func arrive(_ url: URL, _ on: Bool) {
+        arrivingLock.lock()
+        if on { arriving.insert(url.standardizedFileURL.path) } else { arriving.remove(url.standardizedFileURL.path) }
+        arrivingLock.unlock()
+    }
+
     enum Kind: Sendable { case copy, move }
 
     let kind: Kind
     let sources: [URL]
     let dest: URL
     private let lock = NSLock()
+    private var _paused = false
+    /// Card › Pause: the copy waits at its next step until resumed (issue 322).
+    var paused: Bool {
+        get { lock.withLock { _paused } }
+        set { lock.withLock { _paused = newValue } }
+    }
+
     private var _cancelled = false
     var cancelled: Bool {
         get { lock.withLock { _cancelled } }
@@ -122,6 +159,19 @@ final class Transfer: @unchecked Sendable {
     private var done: UInt64 = 0
     private var total: UInt64 = 0
     private var lastReport = Date.distantPast
+    private var touched: [URL] = []
+
+    private func recordTouched(_ url: URL) {
+        lock.withLock { touched.append(url) }
+    }
+
+    private func takeTouched() -> [URL] {
+        lock.withLock {
+            let out = touched
+            touched = []
+            return out
+        }
+    }
 
     init(_ kind: Kind, _ sources: [URL], into dest: URL) {
         self.kind = kind
@@ -141,11 +191,14 @@ final class Transfer: @unchecked Sendable {
     @MainActor
     func start(window: NSWindow?, finished: @escaping ([URL]) -> Void) {
         let count = sources.count
-        let what = count == 1 ? sources[0].lastPathComponent : String(localized: "\(count) items")
+        // the first name and how many more (Windows issue 296: "3 items" said nothing of what they were)
+        let first = sources[0].lastPathComponent
+        let what = count == 1 ? first : String(localized: "\(first) + \(count - 1) more")
         let title = kind == .copy
             ? String(localized: "Copying \(what) to \(dest.lastPathComponent)")
             : String(localized: "Moving \(what) to \(dest.lastPathComponent)")
         let card = StatusCenter.shared.add(title: title, folder: dest) { [weak self] in self?.cancelled = true }
+        card.pause = { [weak self] on in self?.paused = on }
         // Settings › Advanced › Copying, read once for the whole run
         limit = Double(AppSettings.copyLimit) * 1_000_000
         verify = AppSettings.verifyCopies
@@ -160,11 +213,13 @@ final class Transfer: @unchecked Sendable {
                         if let undo = outcome.undo {
                             FileUndo.shared.record(undo, title: self.kind == .copy ? String(localized: "Copy") : String(localized: "Move"))
                         }
+                        FileOps.notifyChanged(self.takeTouched())
                         finished(outcome.made)
                     case .failure(let e):
                         card.fail(e.localizedDescription)
                         Log.write(title + ": " + e.localizedDescription)
                         LongWork.finished(title, seconds: Date().timeIntervalSince(card.started), failed: e.localizedDescription)
+                        FileOps.notifyChanged(self.takeTouched())
                     }
                 }
             }
@@ -187,7 +242,7 @@ final class Transfer: @unchecked Sendable {
         var steps: [Step] = []
         for src in sources {
             let s = src.standardizedFileURL, d = dest.standardizedFileURL
-            if d.path == s.path || d.path.hasPrefix(s.path + "/") {
+            if FileOps.isInside(d, s) {
                 throw FileOps.Failure(message: String(localized: "“\(src.lastPathComponent)” can’t be put inside itself."))
             }
             // moving an item into the folder it is already in does nothing
@@ -231,26 +286,41 @@ final class Transfer: @unchecked Sendable {
         var undo: [FileOp] = []
         var replaced: [URL] = []
         for step in steps {
+            waitWhilePaused()
             if cancelled { break }
             if step.replace {
                 // what is replaced goes to the Trash, so the undo can bring it back
                 var out: NSURL?
                 try fm.trashItem(at: step.target, resultingItemURL: &out)
-                if let t = out as URL? { undo.append(.moves([(from: t, to: step.target)])); replaced.append(t) }
+                if let t = out as URL? {
+                    undo.append(.moves([(from: t, to: step.target)]))
+                    replaced.append(t)
+                    recordTouched(t.deletingLastPathComponent())
+                }
             }
             if sameVolume {
                 try fm.moveItem(at: step.source, to: step.target)
+                recordTouched(step.source.deletingLastPathComponent())
+                recordTouched(step.target.deletingLastPathComponent())
                 undo.append(.moves([(from: step.target, to: step.source)]))
                 done += 1
                 report(card)
             } else {
+                Self.arrive(step.target, true)
+                defer { Self.arrive(step.target, false) }
                 try copy(step.source, to: step.target, card: card)
                 if cancelled {
                     try? fm.removeItem(at: step.target)
                     break
                 }
+                recordTouched(step.target.deletingLastPathComponent())
                 if kind == .move {
+                    // (whatever "Check copies" says: the source goes only when every file of it is at the destination, its size the same)
+                    guard Self.same(step.source, step.target, full: false) else {
+                        throw FileOps.Failure(message: String(localized: "The copy of “\(step.source.lastPathComponent)” does not match the original."))
+                    }
                     try fm.removeItem(at: step.source)
+                    recordTouched(step.source.deletingLastPathComponent())
                     undo.append(.moves([(from: step.target, to: step.source)]))
                 } else {
                     undo.append(.trash([step.target]))
@@ -286,7 +356,16 @@ final class Transfer: @unchecked Sendable {
     private var began = Date()
     private var copied: UInt64 = 0
 
+    /// While paused, the copy waits here (the speed limit's clock waits with it).
+    private func waitWhilePaused() {
+        guard paused else { return }
+        let from = Date()
+        while paused && !cancelled { usleep(100_000) }
+        began = began.addingTimeInterval(Date().timeIntervalSince(from))
+    }
+
     fileprivate func progressed(_ bytes: UInt64) -> Bool {
+        waitWhilePaused()
         if bytes >= fileDone {
             done += bytes - fileDone
             copied += bytes - fileDone
@@ -303,9 +382,17 @@ final class Transfer: @unchecked Sendable {
 
     fileprivate func nextFile() { fileDone = 0 }
 
+    /// The first item copyfile could not copy (its path and why), set from the status callback (issue 712).
+    fileprivate var failure: (path: String, code: Int32)?
+
+    fileprivate func failed(_ path: String, _ code: Int32) {
+        if failure == nil { failure = (path, code) }
+    }
+
     private func copy(_ src: URL, to dst: URL, card: StatusCenter.Card) throws {
         currentCard = card
         nextFile()
+        failure = nil
         let state = copyfile_state_alloc()
         defer { copyfile_state_free(state) }
         let ctx = Unmanaged.passUnretained(self).toOpaque()
@@ -314,8 +401,15 @@ final class Transfer: @unchecked Sendable {
         let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE | COPYFILE_NOFOLLOW_SRC)
         // a limit means bytes are really written: no clone
         let rc = copyfile(src.path, dst.path, state, limit > 0 ? flags & ~copyfile_flags_t(COPYFILE_CLONE) : flags)
+        let code = errno
+        // An item copyfile could not copy stops the whole copy (the callback says COPYFILE_QUIT): a move must never go on to remove a
+        // source that has no whole copy (issue 712: a file it could not read was skipped, the move was "Done" and the file was gone).
+        if let f = failure, !cancelled {
+            let name = URL(fileURLWithPath: f.path).lastPathComponent
+            throw FileOps.Failure(message: String(localized: "“\(name)” could not be copied: \(String(cString: strerror(f.code)))"))
+        }
         if rc != 0 && !cancelled {
-            throw FileOps.Failure(message: String(localized: "“\(src.lastPathComponent)” could not be copied: \(String(cString: strerror(errno)))"))
+            throw FileOps.Failure(message: String(localized: "“\(src.lastPathComponent)” could not be copied: \(String(cString: strerror(code)))"))
         }
         if !cancelled, verify != "off", !Self.same(src, dst, full: verify == "full") {
             throw FileOps.Failure(message: String(localized: "The copy of “\(src.lastPathComponent)” does not match the original."))
@@ -325,17 +419,29 @@ final class Transfer: @unchecked Sendable {
     /// Check copies: every file's size (and date: fast) or content (full) against the original.
     private static func same(_ a: URL, _ b: URL, full: Bool) -> Bool {
         let fm = FileManager.default
+        // a link is compared as a link, by where it points: reading through it fails for a link to nothing
+        func sameLink(_ x: URL, _ y: URL) -> Bool? {
+            guard let tx = try? fm.destinationOfSymbolicLink(atPath: x.path) else { return nil }
+            return (try? fm.destinationOfSymbolicLink(atPath: y.path)) == tx
+        }
+        if let link = sameLink(a, b) { return link }
         var pairs: [(URL, URL)] = [(a, b)]
         if (try? a.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-            guard let walker = fm.enumerator(at: a, includingPropertiesForKeys: [.isDirectoryKey], options: []) else { return false }
+            // the walk's own relative paths: the URLs it gives start /private/var where `a` may say /var, and a link to
+            // nothing can't be standardized back, so its counterpart in `b` was looked for in the wrong place
+            guard let walker = fm.enumerator(atPath: a.path) else { return false }
             pairs = []
-            let base = a.standardizedFileURL.path
-            for case let u as URL in walker where (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true {
-                let rel = String(u.standardizedFileURL.path.dropFirst(base.count))
-                pairs.append((u, URL(fileURLWithPath: b.path + rel)))
+            for case let rel as String in walker {
+                let x = a.appendingPathComponent(rel)
+                if (try? x.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { continue }
+                pairs.append((x, b.appendingPathComponent(rel)))
             }
         }
         for (x, y) in pairs {
+            if let link = sameLink(x, y) {
+                guard link else { return false }
+                continue
+            }
             let vx = try? x.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let vy = try? y.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             guard let vx, let vy, vx.fileSize == vy.fileSize else { return false }
@@ -366,9 +472,15 @@ final class Transfer: @unchecked Sendable {
 
 /// copyfile's status callback: progress inside a file, and the start of the next one.
 private let transferCallback: @convention(c) (Int32, Int32, copyfile_state_t?, UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Int32 = {
-    what, stage, state, _, _, ctx in
+    what, stage, state, src, _, ctx in
     guard let ctx else { return COPYFILE_CONTINUE }
     let transfer = Unmanaged<Transfer>.fromOpaque(ctx).takeUnretainedValue()
+    // an item that could not be copied stops the copy: COPYFILE_CONTINUE here meant "skip it" to copytree, which then returned success.
+    // (Not for extended attributes: a disk that keeps none, such as exFAT, must still take the file itself.)
+    if stage == COPYFILE_ERR && what != COPYFILE_COPY_XATTR {
+        transfer.failed(src.map { String(cString: $0) } ?? "", errno)
+        return COPYFILE_QUIT
+    }
     if what == COPYFILE_RECURSE_FILE && stage == COPYFILE_START { transfer.nextFile() }
     if what == COPYFILE_COPY_DATA && stage == COPYFILE_PROGRESS, let state {
         var copied: off_t = 0

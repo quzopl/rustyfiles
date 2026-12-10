@@ -1,4 +1,4 @@
-//! Reordering the dock's icons by dragging (a user's report: "dockta simgelerin yerini değiştiremiyorum"). Pure: the pointer, the slots
+//! Reordering the dock's icons by dragging. Pure: the pointer, the slots
 //! and the clock are arguments, so the rules and the state of a drag are tested without a window. `middle.rs` feeds it the pointer and
 //! draws what it says; the model's order and the pin file are changed by what [`Drag::finish`] returns.
 //!
@@ -128,12 +128,40 @@ pub fn drop_result(kinds: &[Kind], from: usize, to: usize, outside: bool) -> Lan
     }
 }
 
-/// Changes the island's model for a drop: the pin list (`pins`, one pin per pinned item, in the items' order) or the remembered order of the
-/// running apps (`seen`, the group keys). `items` are the island's items as they were drawn. False when nothing could be changed (a drop
-/// of nothing, an app that cannot be pinned): the model is then as it was.
+/// The place in the pin list of each pinned item the island shows, left to right. The island's pinned items are the pins in their order
+/// (`model::merge` makes one of each, with the pin's name and start), some of them left out: the ones not running while the left island
+/// shows those (Settings › Dock), the ones the user hid (`model::shape`). A drop is told in the island's places and the pin list is
+/// changed in its own: a place of the island taken for a place of the list moved another pin (a profile of Chrome dropped in front of
+/// another moved the idle pin between them, and the island showed the same order again).
+fn pin_places(items: &[DockItem], pins: &[PinnedApp]) -> Vec<usize> {
+    let mut shown = items.iter().filter_map(|i| if let DockItem::App(a) = i { a.pinned.then_some(a) } else { None }).peekable();
+    let mut places = Vec::new();
+    for (ix, pin) in pins.iter().enumerate() {
+        if shown.peek().is_some_and(|a| a.name == pin.name && a.launch.as_ref() == Some(&pin.launch)) {
+            shown.next();
+            places.push(ix);
+        }
+    }
+    places
+}
+
+/// A drop told in the island's places, told in the pin list's (see [`pin_places`]); the same drop when the island shows every pin.
+fn in_pin_list(landing: Landing, items: &[DockItem], pins: &[PinnedApp]) -> Landing {
+    let places = pin_places(items, pins);
+    let place = |n: usize| places.get(n).copied().unwrap_or(pins.len());
+    match landing {
+        Landing::MovePinned { from, to } => Landing::MovePinned { from: place(from), to: place(to) },
+        Landing::Pin { from, at } => Landing::Pin { from, at: place(at) },
+        other => other,
+    }
+}
+
+/// Changes the island's model for a drop: the pin list (`pins`, the pins the island was made from; it may show only some, see
+/// [`pin_places`]) or the remembered order of the running apps (`seen`, the group keys). `items` are the island's items as they were
+/// drawn. False when nothing could be changed (a drop of nothing, an app that cannot be pinned): the model is then as it was.
 pub fn apply_landing(landing: Landing, items: &[DockItem], pins: &mut Vec<PinnedApp>, seen: &mut Vec<String>) -> bool {
     let pinned = items.iter().take_while(|i| matches!(i, DockItem::App(a) if a.pinned)).count();
-    match landing {
+    match in_pin_list(landing, items, pins) {
         Landing::MovePinned { from, to } if from < pins.len() && to < pins.len() => {
             move_item(pins, from, to);
             true
@@ -198,10 +226,11 @@ impl RightGuard {
 }
 
 /// The places of the pinned apps after a drop, for the pin file (by position among the pinned apps, see `rf_win::dock::pinorder`), when
-/// the drop changes the pin list; `pin_count` is how many pins the island showed. `None` for a drop that does not touch the file: the
+/// the drop changes the pin list; `pins` are the pins the island was made from (see [`pin_places`]). `None` for a drop that does not touch the file: the
 /// running apps' order is the island's own, kept in memory for the session, and writing nothing for it also asks the shell for nothing.
-pub fn placed(landing: Landing, items: &[DockItem], pin_count: usize) -> Option<Vec<Placed>> {
-    match landing {
+pub fn placed(landing: Landing, items: &[DockItem], pins: &[PinnedApp]) -> Option<Vec<Placed>> {
+    let pin_count = pins.len();
+    match in_pin_list(landing, items, pins) {
         Landing::MovePinned { from, to } if from < pin_count && to < pin_count => {
             let mut order: Vec<usize> = (0..pin_count).collect();
             move_item(&mut order, from, to);
@@ -251,6 +280,8 @@ pub fn fill_slots(all: &[String], subset: &[String]) -> Vec<String> {
 pub struct Slide {
     pub from: f32,
     pub t0: u64,
+    /// How far it swings past its slot (the dock's livelier motion, `plan::lively_bounce`; 0: not at all).
+    pub bounce: f32,
 }
 
 impl Slide {
@@ -260,7 +291,7 @@ impl Slide {
         if duration_ms == 0 || elapsed >= u64::from(duration_ms) {
             return 0.0;
         }
-        self.from * (1.0 - rf_win::dock::spring::curve(elapsed as f32 / duration_ms as f32))
+        self.from * (1.0 - rf_win::dock::spring::curve_with(elapsed as f32 / duration_ms as f32, self.bounce))
     }
 
     /// Whether it is still moving at `now`.
@@ -302,6 +333,8 @@ pub struct Drag {
     pointer_y: Option<f32>,
     /// How long a slide takes: `SLIDE_MS`, or 0 when the app's animations are off (the icons arrive at once).
     dur: u32,
+    /// The slides' bounce (see `Slide::bounce`).
+    bounce: f32,
 }
 
 /// How a drag ended.
@@ -319,11 +352,11 @@ pub struct Finished {
 
 impl Drag {
     /// Picks up item `ix` with the pointer at `pointer_x` (window units, as the slots are). `None`: that item cannot be moved.
-    pub fn begin(kinds: Vec<Kind>, ix: usize, pointer_x: f32, slots: &[(f32, f32)], dur: u32) -> Option<Drag> {
+    pub fn begin(kinds: Vec<Kind>, ix: usize, pointer_x: f32, slots: &[(f32, f32)], dur: u32, bounce: f32) -> Option<Drag> {
         let range = range(&kinds, ix)?;
         let slot_x = slots.get(ix)?.0;
         let n = kinds.len();
-        Some(Drag { ix, kinds, range, grab: pointer_x - slot_x, order: (0..n).collect(), slides: vec![Slide::default(); n], lift: Slide::default(), outside: false, pointer_x, pointer_y: None, dur })
+        Some(Drag { ix, kinds, range, grab: pointer_x - slot_x, order: (0..n).collect(), slides: vec![Slide::default(); n], lift: Slide::default(), outside: false, pointer_x, pointer_y: None, dur, bounce })
     }
 
     /// How many items the drag was made for.
@@ -398,7 +431,7 @@ impl Drag {
                 let before = self.slot_of(item);
                 if before != slot && item != self.ix {
                     let off = self.slides[item].offset(now, self.dur);
-                    self.slides[item] = Slide { from: slide_from(slots[before].0, off, slots[slot].0), t0: now };
+                    self.slides[item] = Slide { from: slide_from(slots[before].0, off, slots[slot].0), t0: now, bounce: self.bounce };
                 }
             }
             self.order = next;
@@ -406,7 +439,7 @@ impl Drag {
         }
         if was_outside != self.outside {
             // the icon in the hand goes back to its place, or leaves it for the pointer again, without a jump
-            self.lift = Slide { from: was_x - if self.outside { slots[self.ix].0 } else { self.pointer_base(slots) }, t0: now };
+            self.lift = Slide { from: was_x - if self.outside { slots[self.ix].0 } else { self.pointer_base(slots) }, t0: now, bounce: self.bounce };
             changed = true;
         }
         changed || (!self.outside && was_x != self.held_x(slots, now))
@@ -423,7 +456,7 @@ impl Drag {
             .map(|slot| {
                 let item = order[slot];
                 let at = if item == self.ix { held } else { self.item_x(item, slots, now) };
-                Slide { from: slide_from(at, 0.0, slots[slot].0), t0: now }
+                Slide { from: slide_from(at, 0.0, slots[slot].0), t0: now, bounce: self.bounce }
             })
             .collect();
         Finished { drop, order, slides, dur: self.dur }
@@ -557,7 +590,7 @@ mod tests {
 
     #[test]
     fn a_slide_starts_away_from_its_slot_ends_in_it_and_never_overshoots() {
-        let s = Slide { from: 54.0, t0: 100 };
+        let s = Slide { from: 54.0, t0: 100, bounce: 0.0 };
         assert_eq!(s.offset(100, SLIDE_MS), 54.0);
         assert_eq!(s.offset(100 + u64::from(SLIDE_MS), SLIDE_MS), 0.0);
         assert_eq!(s.offset(10_000, SLIDE_MS), 0.0);
@@ -568,7 +601,7 @@ mod tests {
             assert!((0.0..=54.0).contains(&o) && o <= last + 1e-4, "monotonic and bounded at {ms}: {o}");
             last = o;
         }
-        let back = Slide { from: -54.0, t0: 0 };
+        let back = Slide { from: -54.0, t0: 0, bounce: 0.0 };
         assert!((-54.0..=0.0).contains(&back.offset(40, SLIDE_MS)));
         // no animation: arrives at once
         assert_eq!(s.offset(100, 0), 0.0);
@@ -598,7 +631,7 @@ mod tests {
     }
 
     fn running(name: &str, hwnd: isize) -> (String, Vec<rf_win::tasklist::Task>) {
-        let task = rf_win::tasklist::Task { hwnd, title: name.into(), pid: hwnd as u32, exe: Some(format!("c:/apps/{name}.exe").into()), app_id: None, minimized: false };
+        let task = rf_win::tasklist::Task { hwnd, title: name.into(), pid: hwnd as u32, exe: Some(format!("c:/apps/{name}.exe").into()), app_id: None, minimized: false, relaunch: None };
         (task.group(), vec![task])
     }
 
@@ -623,7 +656,7 @@ mod tests {
         let shown = |end: &Finished| end.order.iter().take(4).map(|&i| names(&items)[i].clone()).collect::<Vec<_>>();
 
         // the pinned a is carried behind b
-        let mut d = Drag::begin(k.clone(), 0, 22.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(k.clone(), 0, 22.0, &s, SLIDE_MS, 0.0).unwrap();
         d.moved(70.0, 50.0, glass(), &s, NOW);
         let end = d.finish(true, &s, NOW);
         let (mut p2, mut seen2) = (pins.clone(), seen.clone());
@@ -632,7 +665,7 @@ mod tests {
         assert_eq!(names(&build(&p2, &mut seen2)), ["b*", "a*", "x", "y"]);
 
         // the running y is carried in front of x: only the remembered order changes, no pin is made
-        let mut d = Drag::begin(k.clone(), 3, 180.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(k.clone(), 3, 180.0, &s, SLIDE_MS, 0.0).unwrap();
         d.moved(100.0, 50.0, glass(), &s, NOW);
         assert_eq!(d.target(), 2);
         let end = d.finish(true, &s, NOW);
@@ -643,7 +676,7 @@ mod tests {
         assert_eq!(names(&build(&p2, &mut seen2)), ["a*", "b*", "y", "x"]);
 
         // the running x is carried between the two pinned apps: it is pinned there
-        let mut d = Drag::begin(k.clone(), 2, 130.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(k.clone(), 2, 130.0, &s, SLIDE_MS, 0.0).unwrap();
         d.moved(66.0, 50.0, glass(), &s, NOW);
         assert_eq!(d.target(), 1);
         let end = d.finish(true, &s, NOW);
@@ -667,7 +700,7 @@ mod tests {
     fn carrying_an_icon_across_makes_the_others_slide_into_the_room() {
         let s = slots();
         // item 0 picked up where the pointer is 10 units into it
-        let mut d = Drag::begin(row(true), 0, 22.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(row(true), 0, 22.0, &s, SLIDE_MS, 0.0).unwrap();
         assert_eq!(d.target(), 0);
         // the pointer moves right, over the second slot: the icon follows (60 = 70 less the 10 it was grabbed at), the second icon moves
         // into the first slot
@@ -689,7 +722,7 @@ mod tests {
     #[test]
     fn a_small_move_inside_the_slot_changes_the_look_but_not_the_order() {
         let s = slots();
-        let mut d = Drag::begin(row(true), 0, 22.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(row(true), 0, 22.0, &s, SLIDE_MS, 0.0).unwrap();
         assert!(d.moved(30.0, 50.0, glass(), &s, NOW), "the icon follows the pointer");
         assert_eq!(d.target(), 0);
         assert!(!d.moved(30.0, 50.0, glass(), &s, NOW), "the same place again draws nothing new");
@@ -698,7 +731,7 @@ mod tests {
     #[test]
     fn dropping_commits_the_order_and_the_slides_start_where_the_icons_were_drawn() {
         let s = slots();
-        let mut d = Drag::begin(row(true), 0, 22.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(row(true), 0, 22.0, &s, SLIDE_MS, 0.0).unwrap();
         d.moved(70.0, 50.0, glass(), &s, NOW);
         let end = d.finish(true, &s, NOW + 10);
         assert_eq!(end.drop, Landing::MovePinned { from: 0, to: 1 });
@@ -715,17 +748,17 @@ mod tests {
     #[test]
     fn dropping_a_running_app_among_the_pinned_pins_it_and_dropping_it_on_the_places_does_not() {
         let s = slots();
-        let mut d = Drag::begin(row(true), 2, 130.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(row(true), 2, 130.0, &s, SLIDE_MS, 0.0).unwrap();
         d.moved(20.0, 50.0, glass(), &s, NOW);
         assert_eq!(d.target(), 0);
         assert_eq!(d.clone().finish(true, &s, NOW).drop, Landing::Pin { from: 2, at: 0 });
         // carried far to the right it stops at the last running slot: a move among the running ones
-        let mut d = Drag::begin(row(true), 2, 130.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(row(true), 2, 130.0, &s, SLIDE_MS, 0.0).unwrap();
         d.moved(900.0, 50.0, glass(), &s, NOW);
         assert_eq!(d.target(), 3);
         assert_eq!(d.finish(true, &s, NOW).drop, Landing::MoveRunning { from: 2, to: 3 });
         // one that cannot be pinned stays among the running ones whatever the pointer does
-        let mut d = Drag::begin(row(false), 3, 180.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(row(false), 3, 180.0, &s, SLIDE_MS, 0.0).unwrap();
         d.moved(-500.0, 50.0, glass(), &s, NOW);
         assert_eq!(d.target(), 2);
     }
@@ -734,14 +767,14 @@ mod tests {
     fn the_places_and_the_separator_cannot_be_picked_up() {
         let s = slots();
         for fixed in 4..7 {
-            assert!(Drag::begin(row(true), fixed, 100.0, &s, SLIDE_MS).is_none());
+            assert!(Drag::begin(row(true), fixed, 100.0, &s, SLIDE_MS, 0.0).is_none());
         }
     }
 
     #[test]
     fn leaving_the_dock_far_above_puts_everything_back_and_a_drop_there_does_nothing() {
         let s = slots();
-        let mut d = Drag::begin(row(true), 0, 22.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(row(true), 0, 22.0, &s, SLIDE_MS, 0.0).unwrap();
         d.moved(100.0, 50.0, glass(), &s, NOW);
         assert_eq!(d.target(), 1);
         // the pointer goes well above the glass: the order is the old one again and the icon in the hand shows its place
@@ -762,7 +795,7 @@ mod tests {
     #[test]
     fn cancelling_with_escape_or_the_right_button_puts_everything_back() {
         let s = slots();
-        let mut d = Drag::begin(row(true), 1, 80.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(row(true), 1, 80.0, &s, SLIDE_MS, 0.0).unwrap();
         d.moved(20.0, 50.0, glass(), &s, NOW);
         assert_eq!(d.target(), 0);
         let end = d.finish(false, &s, NOW + 5);
@@ -788,7 +821,7 @@ mod tests {
     #[test]
     fn the_drag_remembers_where_the_pointer_was_last() {
         let s = slots();
-        let mut d = Drag::begin(row(true), 0, 22.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(row(true), 0, 22.0, &s, SLIDE_MS, 0.0).unwrap();
         assert_eq!(d.pointer(), None);
         d.moved(70.0, 130.0, glass(), &s, NOW);
         assert_eq!(d.pointer(), Some((70.0, 130.0)));
@@ -826,23 +859,24 @@ mod tests {
     #[test]
     fn only_a_drop_that_changes_the_pins_is_told_to_the_file_and_it_is_told_by_position() {
         let items = model_items();
+        let pins = vec![pin_of("a"), pin_of("b")];
         let positions = |p: Option<Vec<Placed>>| -> Vec<String> {
             p.unwrap().iter().map(|x| match x {
                 Placed::Existing(i) => i.to_string(),
                 Placed::New(a) => a.name.clone(),
             }).collect()
         };
-        assert_eq!(positions(placed(Landing::MovePinned { from: 0, to: 1 }, &items, 2)), ["1", "0"]);
-        assert_eq!(positions(placed(Landing::MovePinned { from: 1, to: 0 }, &items, 2)), ["1", "0"]);
+        assert_eq!(positions(placed(Landing::MovePinned { from: 0, to: 1 }, &items, &pins)), ["1", "0"]);
+        assert_eq!(positions(placed(Landing::MovePinned { from: 1, to: 0 }, &items, &pins)), ["1", "0"]);
         // a running app dropped between the pinned ones is pinned there (item 2 is the running x)
-        assert_eq!(positions(placed(Landing::Pin { from: 2, at: 1 }, &items, 2)), ["0", "X", "1"]);
-        assert_eq!(positions(placed(Landing::Pin { from: 3, at: 0 }, &items, 2)), ["Y", "0", "1"]);
+        assert_eq!(positions(placed(Landing::Pin { from: 2, at: 1 }, &items, &pins)), ["0", "X", "1"]);
+        assert_eq!(positions(placed(Landing::Pin { from: 3, at: 0 }, &items, &pins)), ["Y", "0", "1"]);
         // the running apps' order is the island's own, and nothing at all changes nothing
-        assert!(placed(Landing::MoveRunning { from: 2, to: 3 }, &items, 2).is_none());
-        assert!(placed(Landing::Nothing, &items, 2).is_none());
+        assert!(placed(Landing::MoveRunning { from: 2, to: 3 }, &items, &pins).is_none());
+        assert!(placed(Landing::Nothing, &items, &pins).is_none());
         // a pin that is not there, an item that is not an app
-        assert!(placed(Landing::MovePinned { from: 0, to: 5 }, &items, 2).is_none());
-        assert!(placed(Landing::Pin { from: 4, at: 0 }, &items, 2).is_none(), "the separator is not an app");
+        assert!(placed(Landing::MovePinned { from: 0, to: 5 }, &items, &pins).is_none());
+        assert!(placed(Landing::Pin { from: 4, at: 0 }, &items, &pins).is_none(), "the separator is not an app");
     }
 
     #[test]
@@ -859,27 +893,63 @@ mod tests {
         let names = |f: &PinFile| f.pins.iter().map(|p| p.name.to_lowercase()).collect::<Vec<_>>();
         let pins = vec![pin_of("a"), pin_of("b")];
         // the pinned a carried behind b
-        let mut d = Drag::begin(k.clone(), 0, 22.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(k.clone(), 0, 22.0, &s, SLIDE_MS, 0.0).unwrap();
         d.moved(70.0, 50.0, glass(), &s, NOW);
         let end = d.finish(true, &s, NOW);
         let (mut p2, mut seen) = (pins.clone(), Vec::new());
-        let placed_order = placed(end.drop, &items, 2).unwrap();
+        let placed_order = placed(end.drop, &items, &pins).unwrap();
         assert!(apply_landing(end.drop, &items, &mut p2, &mut seen));
         let mut f = file_of(&pins);
         assert!(f.apply_order(&placed_order, &["a".to_string(), "b".to_string()], |_| true));
         assert_eq!(names(&f), p2.iter().map(|p| p.name.to_lowercase()).collect::<Vec<_>>(), "the file and the model agree");
         assert_eq!(names(&f), ["b", "a"]);
         // the running x carried between them
-        let mut d = Drag::begin(k, 2, 130.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(k, 2, 130.0, &s, SLIDE_MS, 0.0).unwrap();
         d.moved(66.0, 50.0, glass(), &s, NOW);
         let end = d.finish(true, &s, NOW);
         let (mut p3, mut seen) = (pins.clone(), Vec::new());
-        let placed_order = placed(end.drop, &items, 2).unwrap();
+        let placed_order = placed(end.drop, &items, &pins).unwrap();
         assert!(apply_landing(end.drop, &items, &mut p3, &mut seen));
         let mut f = file_of(&pins);
         assert!(f.apply_order(&placed_order, &["a".to_string(), "b".to_string()], |_| true));
         assert_eq!(names(&f), p3.iter().map(|p| p.name.to_lowercase()).collect::<Vec<_>>());
         assert_eq!(names(&f), ["a", "x", "b"]);
+    }
+
+/// The middle island of a dock whose idle pins are shown by the left island (Settings › Dock, `dock_pins_left`).
+    fn middle_without_idle_pins(pins: &[rf_win::dock::PinnedApp], groups: Vec<(String, Vec<rf_win::tasklist::Task>)>) -> Vec<DockItem> {
+        let mut items = rf_win::dock::model::merge(pins, groups, 0);
+        items.retain(|i| !matches!(i, DockItem::App(a) if a.pinned && !a.running()));
+        items
+    }
+
+    #[test]
+    fn a_pinned_app_moves_past_another_with_an_idle_pin_between_them_on_the_left_island() {
+        // pins a, b, c; b is not running, so the left island shows it and the middle island's pinned places are a and c. Measured on a
+        // dock with two Chrome profiles pinned and an idle WebStorm pinned between them: c dropped in front of a moved b instead, and the
+        // island showed the same order again.
+        let pins = vec![pin_of("a"), pin_of("b"), pin_of("c")];
+        let groups = || vec![running("a", 1), running("c", 3)];
+        let items = middle_without_idle_pins(&pins, groups());
+        assert_eq!(names(&items), ["a*", "c*"]);
+        let (mut moved, mut seen) = (pins.clone(), Vec::new());
+        assert!(apply_landing(Landing::MovePinned { from: 1, to: 0 }, &items, &mut moved, &mut seen));
+        assert_eq!(names(&middle_without_idle_pins(&moved, groups())), ["c*", "a*"]);
+        // and the other way: a carried behind c
+        let mut moved = pins.clone();
+        assert!(apply_landing(Landing::MovePinned { from: 0, to: 1 }, &items, &mut moved, &mut seen));
+        assert_eq!(names(&middle_without_idle_pins(&moved, groups())), ["c*", "a*"]);
+        // the file is told the same order, and the idle pin keeps its place among the others
+        let mut f = rf_win::dock::ownpins::PinFile::default();
+        f.seed(&pins);
+        assert!(f.apply_order(&placed(Landing::MovePinned { from: 0, to: 1 }, &items, &pins).unwrap(), &["a".into(), "b".into(), "c".into()], |_| true));
+        assert_eq!(f.pins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), moved.iter().map(|p| p.name.as_str()).collect::<Vec<_>>());
+        // a running app dropped between them is pinned between them, not next to the idle pin
+        let groups = || vec![running("a", 1), running("c", 3), running("x", 4)];
+        let items = middle_without_idle_pins(&pins, groups());
+        let mut pinned = pins.clone();
+        assert!(apply_landing(Landing::Pin { from: 2, at: 1 }, &items, &mut pinned, &mut seen));
+        assert_eq!(names(&middle_without_idle_pins(&pinned, groups())), ["a*", "x*", "c*"]);
     }
 
     /// The bell is held while an icon is carried, so the slots differ in width (68 under the pointer's place at pick-up down to 44).
@@ -894,7 +964,7 @@ mod tests {
     #[test]
     fn slots_of_different_widths_do_not_make_the_target_flip_back_and_forth_near_a_boundary() {
         let s = bell_slots();
-        let mut d = Drag::begin(four_pinned(), 0, 30.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(four_pinned(), 0, 30.0, &s, SLIDE_MS, 0.0).unwrap();
         // a slow sweep to the right: the target may only grow, one change per boundary crossed
         let (mut last, mut changes) = (d.target(), 0);
         let mut x = 30.0;
@@ -921,7 +991,7 @@ mod tests {
     #[test]
     fn a_drag_that_ends_where_it_began_changes_nothing() {
         let s = slots();
-        let mut d = Drag::begin(row(true), 1, 80.0, &s, SLIDE_MS).unwrap();
+        let mut d = Drag::begin(row(true), 1, 80.0, &s, SLIDE_MS, 0.0).unwrap();
         d.moved(84.0, 50.0, glass(), &s, NOW);
         assert_eq!(d.finish(true, &s, NOW).drop, Landing::Nothing);
     }

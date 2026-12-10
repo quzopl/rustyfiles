@@ -111,12 +111,22 @@ impl Filter {
         if !self.show_system && e.is_system() && e.is_hidden() {
             return false;
         }
-        if !e.is_dir() && (self.folders_only || (!self.patterns.is_empty() && !matches_patterns(&self.patterns, &e.name))) {
+        // (a shortcut is kept whatever the type filter: it may lead to a folder, and Windows' own dialog shows it; issue 1298)
+        let shortcut = &*e.ext == "lnk";
+        if !e.is_dir() && (self.folders_only || (!self.patterns.is_empty() && !shortcut && !matches_patterns(&self.patterns, &e.name))) {
             return false;
         }
         // the shown (localized) name or the real one: "İndir" and "Down" both find Downloads
-        if !self.query.is_empty() && !contains_ignore_case(&e.name, &self.query) && !e.label.as_deref().is_some_and(|l| contains_ignore_case(l, &self.query)) {
-            return false;
+        // (a query with * or ? is a pattern, as it is once Enter sends it to the subfolder search: "*.pdf" typed in the search box
+        // emptied the list until Enter)
+        // ("ext:pdf" words ask for the extension, the words beside them for the name: see `namefilter`)
+        if !self.query.is_empty() {
+            let by_ext = crate::namefilter::has_ext_word(&self.query).then(|| crate::namefilter::parse(&self.query));
+            let text = by_ext.as_ref().map_or(self.query.as_str(), |f| f.name.as_str());
+            let found = |name: &str| text.is_empty() || if text.contains(['*', '?']) { matches_patterns(text, name) } else { contains_ignore_case(name, text) };
+            if by_ext.as_ref().is_some_and(|f| !f.ext_ok(&e.name)) || (!found(&e.name) && !e.label.as_deref().is_some_and(found)) {
+                return false;
+            }
         }
         true
     }
@@ -163,14 +173,33 @@ pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     }
 }
 
-/// Lenient case folding for matching typed text against names: lowercase, drop the combining
-/// dot `"İ".to_lowercase()` produces (so "işlem" finds "İşlem"), and treat dotless `ı` as `i`
-/// (so "ilik" finds "ılık" and "ımg" finds "IMG", whichever key the user's layout has).
+/// Lenient case and normalization folding for matching typed text against names: compose NFD to
+/// NFC (macOS APFS/Finder hands out NFD for accented Latin and Arabic Hamza forms while keyboards
+/// send NFC), lowercase, drop the combining dot `"İ".to_lowercase()` produces (so "işlem" finds
+/// "İşlem"), strip Arabic Tashkeel/Tatweel (`\u{0640}`, `\u{064B}..=\u{065F}`, `\u{0670}`), map
+/// Alef Wasla (`ٱ`) to bare Alef (`ا`), and treat dotless `ı` as `i`.
 pub fn fold_case(s: &str) -> String {
-    s.chars()
+    use unicode_normalization::{IsNormalized, UnicodeNormalization as _, is_nfc_quick};
+    // (plain ASCII, and a name already composed, which nearly every name made on Windows is, skip the composing: this runs for
+    // every name a filter or a pattern looks at)
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    let composed: std::borrow::Cow<str> = if is_nfc_quick(s.chars()) == IsNormalized::Yes { s.into() } else { s.nfc().collect::<String>().into() };
+    composed
+        .chars()
         .flat_map(char::to_lowercase)
-        .filter(|&c| c != '\u{307}')
-        .map(|c| if c == 'ı' { 'i' } else { c })
+        .filter(|&c| {
+            c != '\u{307}'
+                && c != '\u{0640}'
+                && !('\u{064B}'..='\u{065F}').contains(&c)
+                && c != '\u{0670}'
+        })
+        .map(|c| match c {
+            'ı' => 'i',
+            '\u{0671}' => 'ا',
+            _ => c,
+        })
         .collect()
 }
 
@@ -185,6 +214,18 @@ mod fold_tests {
         assert!(contains_ignore_case("IMG_001.jpg", "ımg"));
         assert!(contains_ignore_case("Şeker.txt", "şek"));
         assert!(!contains_ignore_case("Şeker.txt", "sek"));
+    }
+
+    #[test]
+    fn nfd_and_arabic_tashkeel_matching() {
+        // NFD names from macOS Finder/Safari matched against NFC keyboard input
+        assert!(contains_ignore_case("cafe\u{0301}.pdf", "café"));
+        assert!(contains_ignore_case("go\u{0308}ru\u{0308}ntu\u{0308}.jpg", "görüntü"));
+        assert!(contains_ignore_case("ت\u{0627}\u{0654}مين_المشروع.pdf", "تأمين"));
+        // Vocalized (Tashkeel) and Kashida (Tatweel) Arabic filenames matched by plain query
+        assert!(contains_ignore_case("بِسْمِ_اللَّهِ.pdf", "بسم الله".split_whitespace().next().unwrap()));
+        assert!(contains_ignore_case("مُشْرُوعـنا.docx", "مشروعنا"));
+        assert!(contains_ignore_case("ٱلْكِتَاب.pdf", "الكتاب"));
     }
 }
 
@@ -207,6 +248,19 @@ mod tests {
         assert_eq!(&k.name[..k.stem_len()], "a");
     }
 
+    /// Issue 1298: an Open/Save dialog's type filter keeps shortcuts, which may lead to a folder (Windows' own dialog shows them);
+    /// a folder picker still lists folders only.
+    #[test]
+    fn a_dialog_type_filter_keeps_shortcuts() {
+        let link = Entry::new("Projeler.lnk", EntryKind::File, 0, 0, 0, 0);
+        let other = Entry::new("a.rs", EntryKind::File, 0, 0, 0, 0);
+        let f = Filter { patterns: "*.txt".into(), ..Default::default() };
+        assert!(f.accepts(&link));
+        assert!(!f.accepts(&other));
+        let folders = Filter { folders_only: true, ..Default::default() };
+        assert!(!folders.accepts(&link));
+    }
+
     #[test]
     fn filter_hidden_and_query() {
         let hidden = Entry::new("h", EntryKind::File, 0, 0, 0, attrs::HIDDEN);
@@ -220,6 +274,26 @@ mod tests {
         assert!(f.accepts(&normal));
         assert!(!f.accepts(&hidden));
         assert!(contains_ignore_case("Çalışma", "çalış"));
+    }
+
+    #[test]
+    fn a_query_with_a_star_is_a_pattern() {
+        let pdf = Entry::new("Rapor.PDF", EntryKind::File, 0, 0, 0, 0);
+        let txt = Entry::new("pdf notes.txt", EntryKind::File, 0, 0, 0, 0);
+        let f = Filter { query: "*.pdf".into(), ..Default::default() };
+        assert!(f.accepts(&pdf) && !f.accepts(&txt));
+        let f = Filter { query: "rap?r*".into(), ..Default::default() };
+        assert!(f.accepts(&pdf) && !f.accepts(&txt));
+        // without one it stays "contains"
+        let f = Filter { query: "pdf".into(), ..Default::default() };
+        assert!(f.accepts(&pdf) && f.accepts(&txt));
+        // an extension asked for, alone and beside a part of the name
+        let f = Filter { query: "ext:pdf".into(), ..Default::default() };
+        assert!(f.accepts(&pdf) && !f.accepts(&txt));
+        let f = Filter { query: "notes ext:txt,md".into(), ..Default::default() };
+        assert!(f.accepts(&txt) && !f.accepts(&pdf));
+        let f = Filter { query: "rapor ext:txt".into(), ..Default::default() };
+        assert!(!f.accepts(&txt) && !f.accepts(&pdf));
     }
 }
 

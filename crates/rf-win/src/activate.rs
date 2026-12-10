@@ -2,7 +2,7 @@
 //! jump-list tasks, the Start panel's All apps entries when the shell refuses).
 //!
 //! The application activation manager (`IApplicationActivationManager::ActivateApplication`) is what the shell itself calls for such an
-//! app. Measured on the user's PC with NO Explorer: the call starts the app and then does not return (the app's window was up, the call
+//! app. Measured on a PC with NO Explorer: the call starts the app and then does not return (the app's window was up, the call
 //! still out after 40 s). So the call is made on a thread of its own, never on the caller's (the dock's click handlers and the shared
 //! shell thread must not hang), and the answer is waited for only [`ACTIVATION_WAIT`]:
 //!
@@ -182,12 +182,14 @@ mod tests {
         assert_eq!(activation_outcome(None), Ok(()), "with no Explorer the call starts the app and stays out");
     }
 
-    /// An id that is no app: the manager answers with an error well inside the wait, and the error reaches the caller. Starts nothing.
+    /// An id that is no app: Windows' activation manager answers with an error, and it comes back as one. Starts nothing. Asked
+    /// without [`ACTIVATION_WAIT`]: a busy machine (a full test run) answered later than that, and a late answer is taken as a start
+    /// by design (that rule has its own test above).
     #[test]
     fn an_id_that_is_no_app_comes_back_as_an_error() {
-        let r = packaged("rustyfiles.test.NoSuchPackage_0000000000000!App", "");
+        let r = run_contexts(|ctx| try_once(ctx, "rustyfiles.test.NoSuchPackage_0000000000000!App", ""));
         let e = r.expect_err("nothing is installed under this id");
-        assert!(e.to_string().starts_with("activation:"), "{e}");
+        assert!(e.starts_with("activation:"), "{e}");
     }
 
     #[test]

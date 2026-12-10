@@ -37,7 +37,7 @@ use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
-use windows::Win32::Foundation::{HWND, LUID, POINT, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, LUID, POINT, RECT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::Dwm::{
@@ -48,21 +48,27 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1,
 };
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
+};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext};
-use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, GetClientRect, GetCursorPos, IsIconic, IsWindow, IsWindowVisible, IsZoomed, WindowFromPoint};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOTOWNER, GetAncestor, GetClientRect, GetCursorPos, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, WindowFromPoint,
+};
 use windows::core::{BOOL, Interface};
 
 use super::capture::{Dirty, MonError, Monitor, Pumped, is_device_lost, locate};
 use super::cover;
 use super::crossproc::{self, Foreign};
 use super::geom::Rc;
-use super::gpu::{Geometry, Gpu, LensList, Look, Region, Renderer, glass_pass, prep, region_pad, reuse};
+use super::gpu::{self, Geometry, Gpu, LensList, Look, Region, Renderer, glass_pass, region_pad, reuse};
 use super::lens::LensSet;
 use super::rest::{self, Care};
-use super::watch;
 use super::retry::SessionRetry;
+use super::reveal::AffinityReveal;
+use super::watch;
 use super::wgc::{self, Access, Exclusion, Power};
 use super::{CaptureMode, Cmd, GlassOptions, GlassState, Shadow, set_mode};
 
@@ -115,6 +121,34 @@ const STATS_EVERY: Duration = Duration::from_secs(5);
 const DEVICE_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// How often a running session backend looks again at the permission it was started on (reading it is a cheap, silent query).
 const ACCESS_CHECK_EVERY: Duration = Duration::from_secs(10);
+/// How often the input desktop is looked at while a capture waits for the user's ordinary one.
+const INPUT_DESKTOP_CHECK_EVERY: Duration = Duration::from_millis(250);
+
+/// Whether a desktop's name is the user's ordinary input desktop. The lock screen and a secure desktop (UAC) are named "Winlogon":
+/// a capture opened from our desktop while those are the input desktop belongs to the wrong desktop and never delivers a frame, and
+/// a glass window that never gets a frame stays `Starting` for ever (it neither falls back nor retries: the island keeps its own fill).
+/// The pure part, tested below.
+fn desktop_name_ready(name: &str) -> bool {
+    name.trim_matches('\0').eq_ignore_ascii_case("Default")
+}
+
+/// Whether the input desktop is the user's ordinary one now. Opening it also fails while a secure desktop is in front; that is a
+/// "not yet", not an error.
+fn input_desktop_ready() -> bool {
+    // SAFETY: a read-only handle to the input desktop, closed here; the name is copied into a buffer of 64 wide characters.
+    unsafe {
+        let Ok(desk) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) else { return false };
+        let mut name = [0u16; 64];
+        let mut needed = 0u32;
+        let read = GetUserObjectInformationW(HANDLE(desk.0), UOI_NAME, Some(name.as_mut_ptr() as *mut _), (name.len() * 2) as u32, Some(&mut needed));
+        let _ = CloseDesktop(desk);
+        if read.is_err() {
+            return false;
+        }
+        let units = (needed as usize / 2).min(name.len());
+        desktop_name_ready(&String::from_utf16_lossy(&name[..units]))
+    }
+}
 
 /// The wait of a turn on a quiet desktop. Only Desktop Duplication needs the shorter one while a lens is held (see `LENS_WAIT_MS`).
 /// How long the loop sleeps when no glass is worked for. Covered glass may come into view at any moment and nothing tells (the z order
@@ -185,6 +219,27 @@ impl Gfx {
 /// The window that owns `hwnd` all the way up (itself when it is not owned): the window the user would call "the app's window".
 fn root_owner(hwnd: isize) -> isize {
     unsafe { GetAncestor(hwnd_of(hwnd), GA_ROOTOWNER).0 as isize }
+}
+
+/// Whether `hwnd` is a window of this very process.
+fn ours(hwnd: isize) -> bool {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd_of(hwnd), Some(&mut pid)) };
+    pid != 0 && pid == std::process::id()
+}
+
+/// The root owner that counts as in front, for the glass: the foreground window's root owner, except when the foreground window is one
+/// of this process's own side windows (`side`: a menu, a tooltip, the hidden owner of Windows' classic menu, a dialog: ours and not one
+/// of the glass windows that may freeze). Then the window that was in front (`before`) still is: a right click must not freeze the
+/// glass of the window it was made in (the menu took the focus and the window's HyperGlass stopped).
+fn front_root(fg: isize, fg_root: isize, side: bool, before: isize) -> isize {
+    if fg == 0 {
+        0
+    } else if side {
+        before
+    } else {
+        fg_root
+    }
 }
 
 /// The root owner of the window under the pointer, 0 when there is none (or the pointer cannot be read).
@@ -280,11 +335,24 @@ struct WinGeo {
     /// The radius the system cuts this window's corners with, px at 100 % (0: it does not round, as on Windows 10).
     round: f32,
     hmon: isize,
+    /// Other monitors the window's client area reaches onto (0: none): their pictures fill the part of the backdrop that lies on them
+    /// (issue 383).
+    also: [isize; 2],
 }
 
 impl WinGeo {
     fn scale(&self) -> f32 {
         self.dpi as f32 / 96.0
+    }
+
+    /// Whether the window's backdrop comes (partly) from monitor `hmon`.
+    fn on(&self, hmon: isize) -> bool {
+        self.hmon == hmon || (hmon != 0 && self.also.contains(&hmon))
+    }
+
+    /// Every monitor its backdrop comes from.
+    fn monitors(&self) -> impl Iterator<Item = isize> + '_ {
+        std::iter::once(self.hmon).chain(self.also.iter().copied().filter(|&m| m != 0))
     }
     fn radius_px(&self) -> f32 {
         if self.square { 0.0 } else { self.round * self.scale() }
@@ -367,7 +435,24 @@ unsafe fn measure(hwnd: isize, dwm: &mut BTreeMap<isize, DwmFacts>, now: Instant
         && origin.y <= mi.rcMonitor.top
         && origin.x + w as i32 >= mi.rcMonitor.right
         && origin.y + ht as i32 >= mi.rcMonitor.bottom;
-    Seen::Shown(WinGeo { x: origin.x, y: origin.y, w, h: ht, dpi, square: covers || IsZoomed(h).as_bool(), round: facts.round, hmon: hmon.0 as isize })
+    let also = monitors_also(RECT { left: origin.x, top: origin.y, right: origin.x + w as i32, bottom: origin.y + ht as i32 }, hmon.0 as isize);
+    Seen::Shown(WinGeo { x: origin.x, y: origin.y, w, h: ht, dpi, square: covers || IsZoomed(h).as_bool(), round: facts.round, hmon: hmon.0 as isize, also })
+}
+
+/// The monitors other than `main` that `r` (screen px) lies on, two at most.
+unsafe fn monitors_also(r: RECT, main: isize) -> [isize; 2] {
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: windows::Win32::Foundation::LPARAM) -> BOOL {
+        let v = &mut *(data.0 as *mut Vec<isize>);
+        v.push(m.0 as isize);
+        BOOL(1)
+    }
+    let mut found: Vec<isize> = Vec::new();
+    let _ = EnumDisplayMonitors(None, Some(&r), Some(each), windows::Win32::Foundation::LPARAM(&mut found as *mut Vec<isize> as isize));
+    let mut out = [0isize; 2];
+    for (slot, m) in out.iter_mut().zip(found.into_iter().filter(|&m| m != main)) {
+        *slot = m;
+    }
+    out
 }
 
 /// What was last put on the screen for a window. A draw that would produce the same is not made.
@@ -378,6 +463,8 @@ struct Presented {
     look: Look,
     /// Where the lenses were drawn and how opaque: a moving lens makes a draw different, a resting one does not.
     lenses: LensList,
+    /// Per-corner radii, per-edge rim intensity, and clip rect.
+    effects: super::GlassEffects,
 }
 
 struct Stats {
@@ -496,6 +583,7 @@ struct Win {
     /// The glass is only this rectangle of the window (device px from its top left corner), see `GlassOptions::shape`.
     shape: Option<[f32; 4]>,
     shadow: Option<Shadow>,
+    effects: super::GlassEffects,
     /// When the shape last changed: while that is recent the engine does not wait long for a frame (`Engine::frame_wait_ms`).
     shape_changed: Option<Instant>,
     visible: bool,
@@ -539,6 +627,7 @@ impl Win {
             cut_corners: opts.cut_corners,
             shape: opts.shape,
             shadow: opts.shadow,
+            effects: super::GlassEffects::default(),
             shape_changed: None,
             visible: false,
             covered: false,
@@ -703,7 +792,7 @@ enum Drawn {
     Skipped,
 }
 
-unsafe fn draw(gfx: &Gfx, mon: &Monitor, w: &mut Win) -> Result<Drawn, Fail> {
+unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Result<Drawn, Fail> {
     let geo = w.geo.ok_or_else(|| Fail::Window("drawn before it was measured".into()))?;
     let mirror = mon.mirror().ok_or_else(|| Fail::Window("no mirror of the monitor".into()))?;
 
@@ -754,7 +843,11 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, w: &mut Win) -> Result<Drawn, Fail> {
             (reuse(region, mirror, &g, &look), hash)
         }
         _ => {
-            let prepared = prep(&gfx.r, region, mirror, &g, &look, false);
+            let extra: Vec<(&gpu::Source, (i32, i32))> = others
+                .iter()
+                .filter_map(|m| m.mirror().map(|s| (s, (m.rect().left - mrect.left, m.rect().top - mrect.top))))
+                .collect();
+            let prepared = gpu::prep_with(&gfx.r, region, mirror, &extra, &g, &look, false);
             // THE LOOP GUARD. Our own Present can make the compositor produce a new duplication frame whose picture (without our excluded
             // window) is unchanged; drawing for it would keep the engine busy at the refresh rate for ever. So a coarse level of the backdrop
             // is read back, and when it, the geometry, the look and the lenses all equal the last presented state, nothing is drawn.
@@ -769,9 +862,10 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, w: &mut Win) -> Result<Drawn, Fail> {
         }
     };
     prepared.set_lenses(&look, &lenses);
+    prepared.set_effects(w.effects, geo.scale());
     let t1 = Instant::now();
     w.stats.prep += t1 - t0;
-    let now = Presented { hash, geo: g, look, lenses };
+    let now = Presented { hash, geo: g, look, lenses, effects: w.effects };
     if w.presented == Some(now) {
         gfx.r.unbind();
         w.stats.skipped += 1;
@@ -783,6 +877,7 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, w: &mut Win) -> Result<Drawn, Fail> {
     let Some(rtv) = rtv else { return Err(Fail::Window("no render target view".into())) };
     glass_pass(&gfx.r, region, &prepared, &g, &rtv);
     target.sc.Present(0, DXGI_PRESENT(0)).ok().map_err(|e| ctx("Present", e))?;
+    super::bump_present_seq(w.hwnd);
     w.stats.glass += t1.elapsed();
     w.stats.presented += 1;
     w.presented = Some(now);
@@ -921,6 +1016,8 @@ struct Engine {
     parked: Parking,
     /// The foreground window at the last look at the z order, and when that look was made. `cover_due`: look at the next turn.
     last_foreground: isize,
+    /// The root owner that counted as in front at the last look (see `front_root`).
+    front_root: isize,
     last_cover_check: Instant,
     cover_due: bool,
     /// What the window manager last said about each window (`DwmFacts`, asked at most every `DWM_ASK_EVERY`).
@@ -937,6 +1034,15 @@ struct Engine {
     /// Set while Desktop Duplication is in use because a session could not be had (not because the system said no): the engine tries a
     /// session again on this schedule (`retry.rs`) and goes back to sessions, and so back to visible windows, when one opens.
     session_retry: Option<SessionRetry>,
+    /// Whether the input desktop was the user's ordinary one ("Default") at the last look, and when. Cached: the check opens the
+    /// desktop, and the loop may come back every few milliseconds while it waits.
+    input_desktop: Option<(Instant, bool)>,
+    /// A wait for the user's desktop has been logged and has not ended yet (the log line is written once per wait, not per turn).
+    input_desktop_waiting: bool,
+    /// Cross-process snip reveal watcher active only in `CaptureMode::Affinity`.
+    reveal: Option<AffinityReveal>,
+    /// Safety deadline while capture exclusion is paused for an in-flight snip (`None` when idle).
+    reveal_until: Option<Instant>,
 }
 
 /// The multithreaded WinRT apartment of the engine thread: entered before any WinRT object is touched, left when the thread ends (also
@@ -1003,6 +1109,7 @@ impl Engine {
             last_power_check: Instant::now(),
             parked: Parking::default(),
             last_foreground: 0,
+            front_root: 0,
             last_cover_check: Instant::now(),
             cover_due: true,
             dwm: BTreeMap::new(),
@@ -1011,6 +1118,10 @@ impl Engine {
             session_worked: false,
             throttle: None,
             session_retry: None,
+            input_desktop: None,
+            input_desktop_waiting: false,
+            reveal: None,
+            reveal_until: None,
         }
     }
 
@@ -1027,7 +1138,7 @@ impl Engine {
                 watch::start();
                 self.cover_due = true;
                 self.excl.attach(hwnd);
-                if self.mode == CaptureMode::Affinity {
+                if self.mode == CaptureMode::Affinity && self.reveal_until.is_none() {
                     // The caller set the flag already; set again here because a Detach of an earlier attach of the same window may have
                     // been handled since (it lifts the flag) and this command comes after it in the queue.
                     let _ = super::set_affinity(hwnd, true);
@@ -1040,6 +1151,15 @@ impl Engine {
                     && w.set_options(opts)
                 {
                     self.cover_due = true;
+                }
+            }
+            Cmd::SetEffects { hwnd, effects } => {
+                if let Some(w) = self.wins.get_mut(&hwnd)
+                    && w.effects != effects
+                {
+                    w.effects = effects;
+                    w.shape_changed = Some(Instant::now());
+                    w.dirty = true;
                 }
             }
             Cmd::SetDark { hwnd, dark } => {
@@ -1079,6 +1199,8 @@ impl Engine {
             Cmd::CareChanged => {}
             // (the scan's own clock is set back: the next turn, which comes at once, looks)
             Cmd::ScanNow => self.scan_now = true,
+            Cmd::RevealStart => self.begin_reveal(),
+            Cmd::RevealEnd => self.end_reveal(),
         }
     }
 
@@ -1151,7 +1273,10 @@ impl Engine {
         }
         let now = Instant::now();
         let fg = cover::foreground();
-        let fg_root = if fg == 0 { 0 } else { root_owner(fg) };
+        let root = if fg == 0 { 0 } else { root_owner(fg) };
+        let side = fg != 0 && ours(fg) && !self.wins.get(&root).is_some_and(|w| w.freezable);
+        let fg_root = front_root(fg, root, side, self.front_root);
+        self.front_root = fg_root;
         let under_pointer = root_at_pointer();
         let freeze_all = super::freeze_when_behind();
         let rules = rest::rules_on();
@@ -1302,6 +1427,16 @@ impl Engine {
         if self.wins.is_empty() {
             return true;
         }
+        if let Some(deadline) = self.reveal_until {
+            let now = Instant::now();
+            if now >= deadline {
+                log::warn!("glass: reveal request timed out; restoring capture exclusion");
+                self.end_reveal();
+            } else {
+                // Park on the command channel until Cmd::RevealEnd or safety deadline; no sleep or drawing during snip capture.
+                return self.wait_command(deadline.saturating_duration_since(now));
+            }
+        }
         // The look after the wait of the last turn is still good when every window is visible and measured; only windows that are not
         // yet known or are hidden (they may have come back) need a look now.
         let mut lap = Lap::start(self.stats_on);
@@ -1316,6 +1451,16 @@ impl Engine {
         lap.mark(&mut self.turns, 1);
         let waited = self.pump();
         lap.mark(&mut self.turns, 2);
+        // (only the Windows 10 capture can be asked mid-turn to show itself for a snip: the other modes take commands at the turn's
+        // start as before)
+        if self.mode == CaptureMode::Affinity {
+            while let Ok(c) = self.rx.try_recv() {
+                self.command(c);
+            }
+            if self.reveal_until.is_some() {
+                return true;
+            }
+        }
         // The window may have moved while we waited for the frame. A covered window that moved is in view (its owner moved it) and so
         // active now, while its monitor's capture may still be parked: it is resumed before anything is drawn from it, and the turn does
         // not wait (the new frame is asked for by the resume).
@@ -1481,6 +1626,9 @@ impl Engine {
         self.session_worked = true;
         self.reopen = Reopen::default();
         self.session_retry = None;
+        self.reveal_until = None;
+        super::set_revealing(false);
+        self.reveal = None;
         self.mode = CaptureMode::Session;
         set_mode(CaptureMode::Session);
         self.excl.set_extras(super::extras_snapshot());
@@ -1494,11 +1642,31 @@ impl Engine {
         }
     }
 
+    /// Whether a capture may be opened now: the input desktop must be the user's ordinary one (see [`input_desktop_ready`]). Cached
+    /// for a moment, because the loop comes back every few milliseconds while it waits.
+    fn desktop_ready(&mut self, now: Instant) -> bool {
+        if let Some((at, ready)) = self.input_desktop
+            && now.duration_since(at) < INPUT_DESKTOP_CHECK_EVERY
+        {
+            return ready;
+        }
+        let ready = input_desktop_ready();
+        if ready && self.input_desktop_waiting {
+            log::info!("glass: the user's desktop is in front again; the screen capture starts");
+            self.input_desktop_waiting = false;
+        } else if !ready && !self.input_desktop_waiting {
+            log::info!("glass: the input desktop is not the user's yet (a lock screen or a secure desktop is in front); the screen capture waits");
+            self.input_desktop_waiting = true;
+        }
+        self.input_desktop = Some((now, ready));
+        ready
+    }
+
     /// One capture per monitor that has an ACTIVE window (shown and not covered); none for the others. A capture whose glass is no
     /// longer seen is kept for `SESSION_GRACE` (and not used), then closed, and opened again when a glass needs it. The first one made
     /// also decides the backend.
     fn sync_monitors(&mut self) {
-        let want: BTreeSet<isize> = self.wins.values().filter(|w| w.active()).filter_map(|w| w.geo.map(|g| g.hmon)).collect();
+        let want: BTreeSet<isize> = self.wins.values().filter(|w| w.active()).filter_map(|w| w.geo).flat_map(|g| g.monitors().collect::<Vec<_>>()).collect();
         let open: Vec<isize> = self.mons.keys().copied().collect();
         let change = self.parked.update(&open, &want, Instant::now(), SESSION_GRACE);
         for k in change.resumed {
@@ -1513,6 +1681,12 @@ impl Engine {
             self.mons.remove(&k);
         }
         let now = Instant::now();
+        // A capture opened while the lock screen (or a secure desktop) is the input desktop is made from the wrong desktop and never
+        // delivers a frame; the windows then stay `Starting` and paint their own fill for good. Wait for the user's desktop first:
+        // the loop turns again (and comes back here) while a visible window wants a capture.
+        if want.iter().any(|hmon| !self.mons.contains_key(hmon)) && !self.desktop_ready(now) {
+            return;
+        }
         for hmon in want {
             if self.mons.contains_key(&hmon) || !self.reopen.due(hmon, now) {
                 continue;
@@ -1589,6 +1763,51 @@ impl Engine {
         }
         for h in super::extras_snapshot() {
             let _ = super::set_affinity(h, true);
+        }
+        if self.reveal.is_none() {
+            self.reveal = AffinityReveal::start();
+        }
+    }
+
+    /// Freezes glass drawing on the last presented frame and lifts `WDA_EXCLUDEFROMCAPTURE` while Rustyfiles's snip grabs the screen.
+    fn begin_reveal(&mut self) {
+        if self.mode != CaptureMode::Affinity || self.reveal_until.is_some() {
+            return;
+        }
+        super::set_revealing(true);
+        let wins: Vec<isize> = self.wins.keys().copied().collect();
+        let extras = super::extras_snapshot();
+        for h in wins.into_iter().chain(extras) {
+            let _ = super::set_affinity(h, false);
+        }
+        if let Some(r) = &self.reveal {
+            r.set_acknowledged(true);
+        }
+        self.reveal_until = Some(Instant::now() + super::reveal::REVEAL_TIMEOUT);
+    }
+
+    /// Restores `WDA_EXCLUDEFROMCAPTURE`, flushes DWM, and resets monitor duplication once the snip grab finishes.
+    fn end_reveal(&mut self) {
+        if self.reveal_until.take().is_none() {
+            return;
+        }
+        super::set_revealing(false);
+        if let Some(r) = &self.reveal {
+            r.set_acknowledged(false);
+        }
+        if self.mode == CaptureMode::Affinity {
+            let wins: Vec<isize> = self.wins.keys().copied().collect();
+            let extras = super::extras_snapshot();
+            for h in wins.into_iter().chain(extras) {
+                let _ = super::set_affinity(h, true);
+            }
+            unsafe {
+                let _ = DwmFlush();
+                let _ = DwmFlush();
+            }
+            for m in self.mons.values_mut() {
+                m.resume();
+            }
         }
     }
 
@@ -1675,7 +1894,7 @@ impl Engine {
             self.excl.settle(now, wgc::is_window);
         }
         // only monitors with a glass that is seen are looked at; the others hold their session for a while (`parked`)
-        let in_use: BTreeSet<isize> = self.wins.values().filter(|w| w.active()).filter_map(|w| w.geo.map(|g| g.hmon)).collect();
+        let in_use: BTreeSet<isize> = self.wins.values().filter(|w| w.active()).filter_map(|w| w.geo).flat_map(|g| g.monitors().collect::<Vec<_>>()).collect();
         let mut budget = self.frame_wait_ms(); // the first monitor that is waited on waits, the others only look
         // A frame on another monitor ends that wait too, or a long quiet wait (`quiet_wait_ms`) would delay the notice of it by as much.
         // With one monitor this is an empty list and costs nothing.
@@ -1740,7 +1959,7 @@ impl Engine {
     fn note_fresh(&mut self, hmon: isize, r: RECT, dirty: &Dirty) -> bool {
         let mut touched = false;
         for w in self.wins.values_mut().filter(|w| w.active()) {
-            let Some(g) = w.geo.filter(|g| g.hmon == hmon) else { continue };
+            let Some(g) = w.geo.filter(|g| g.on(hmon)) else { continue };
             if dirty.touches(g.x - r.left, g.y - r.top, g.w, g.h, region_pad(g.scale())) {
                 w.restale();
                 touched = true;
@@ -1767,10 +1986,23 @@ impl Engine {
                 continue;
             }
             let Some(mon) = self.mons.get(&hmon) else { continue };
-            if !mon.has_image() {
+            // Pure reuse draws (shape/effects/lens changes on an already-prepared backdrop) do not read a fresh screen capture,
+            // so allow them while a WGC exclusion-list update briefly clears `has_image` (e.g. detaching a backdrop while unclipping an island).
+            let reuse_ok = !w.stale && w.presented.is_some() && mon.mirror().is_some();
+            if !mon.has_image() && !reuse_ok {
                 continue; // dirty stays; drawn as soon as the first picture of the screen is in
             }
-            match unsafe { draw(gfx, mon, w) } {
+            // the other monitors the window reaches onto, when their picture is in (a missing one leaves its part to the edge pixels)
+            let others: Vec<&Monitor> = w
+                .geo
+                .map(|g| g.also)
+                .unwrap_or_default()
+                .iter()
+                .filter(|&&m| m != 0 && !self.parked.is_parked(m))
+                .filter_map(|m| self.mons.get(m))
+                .filter(|m| m.has_image())
+                .collect();
+            match unsafe { draw(gfx, mon, &others, w) } {
                 Ok(_) => {
                     w.dirty = false;
                     if looked {
@@ -1914,6 +2146,9 @@ impl Engine {
         self.reopen = Reopen::default();
         self.session_worked = false;
         self.session_retry = None;
+        self.reveal_until = None;
+        super::set_revealing(false);
+        self.reveal = None;
         self.gfx = None;
         self.access_job = None;
         self.mode = CaptureMode::Off;
@@ -1929,6 +2164,29 @@ impl Engine {
 mod tests {
     use super::super::LookParams;
     use super::*;
+
+    #[test]
+    fn only_the_users_ordinary_input_desktop_may_be_captured() {
+        assert!(desktop_name_ready("Default"));
+        assert!(desktop_name_ready("default"));
+        assert!(desktop_name_ready("Default\0"));
+        assert!(!desktop_name_ready("Winlogon"), "the lock screen and a secure desktop");
+        assert!(!desktop_name_ready("Secure Desktop"));
+        assert!(!desktop_name_ready(""));
+    }
+
+    #[test]
+    fn a_menu_of_ours_in_front_leaves_the_window_it_came_from_in_front() {
+        let (main, other) = (100, 200);
+        // an ordinary window in front: its root owner
+        assert_eq!(front_root(main, main, false, 0), main);
+        // our menu (a side window) takes the focus: the main window is still in front, its glass goes on
+        assert_eq!(front_root(555, 555, true, main), main);
+        // another program comes to the front: the main window is behind
+        assert_eq!(front_root(other, other, false, main), other);
+        // nothing in front
+        assert_eq!(front_root(0, 0, false, main), 0);
+    }
 
     /// A change of the look reaches every window the engine holds, whether or not it was drawn before: each is marked for a new backdrop
     /// and a new draw. (The draw reads the value itself, and the loop guard's `Presented` holds the whole `Look`, so that draw is made.)
@@ -2054,7 +2312,7 @@ mod tests {
     fn the_loop_guard_sees_a_new_look() {
         let geo = Geometry { w: 400, h: 300, origin: (0, 0), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None };
         let lenses = LensList::default();
-        let a = Presented { hash: 7, geo, look: Look::regular(false, &LookParams::DEFAULT), lenses };
+        let a = Presented { hash: 7, geo, look: Look::regular(false, &LookParams::DEFAULT), lenses, effects: super::super::GlassEffects::default() };
         let b = Presented { look: Look::regular(false, &LookParams { frost: 80.0, ..LookParams::DEFAULT }), ..a };
         let same = a;
         assert!(same == a && a != b);
@@ -2159,7 +2417,7 @@ mod tests {
     // --- glass that is seen -----------------------------------------------------------------------------------------------------------
 
     fn geo_at(x: i32, y: i32, w: u32, h: u32, hmon: isize) -> WinGeo {
-        WinGeo { x, y, w, h, dpi: 96, square: false, round: 8.0, hmon }
+        WinGeo { x, y, w, h, dpi: 96, square: false, round: 8.0, hmon, also: [0; 2] }
     }
 
     /// A window that is shown, measured, drawn and at rest.
@@ -2170,7 +2428,7 @@ mod tests {
         w.dirty = false;
         w.stale = false;
         let g = Geometry { w: geo.w, h: geo.h, origin: (geo.x, geo.y), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None };
-        w.presented = Some(Presented { hash: 7, geo: g, look: Look::regular(true, &LookParams::DEFAULT), lenses: LensList::default() });
+        w.presented = Some(Presented { hash: 7, geo: g, look: Look::regular(true, &LookParams::DEFAULT), lenses: LensList::default(), effects: super::super::GlassEffects::default() });
         w
     }
 

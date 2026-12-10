@@ -7,7 +7,7 @@ enum SettingsPage: CaseIterable {
     /// Marked "Experimental" in the page list, as on Windows.
     var isExperimental: Bool { self == .ferry }
 
-    case general, appearance, layout, files, fileTypes, actions, tags, ferry, dev, advanced, speed, organizer, about
+    case general, appearance, layout, files, fileTypes, actions, tags, ferry, addons, advanced, speed, organizer, about
 
     var title: String {
         switch self {
@@ -18,11 +18,11 @@ enum SettingsPage: CaseIterable {
         case .tags: String(localized: "Tags")
         case .fileTypes: String(localized: "File types")
         case .actions: String(localized: "Keyboard shortcuts")
-        case .dev: String(localized: "Developer tools")
         case .advanced: String(localized: "Advanced")
         case .speed: String(localized: "Speed test")
         case .organizer: String(localized: "File organizer")
         case .ferry: "Ferry"
+        case .addons: String(localized: "Add-ons")
         case .about: String(localized: "About")
         }
     }
@@ -36,11 +36,11 @@ enum SettingsPage: CaseIterable {
         case .tags: "tag"
         case .fileTypes: "file-type"
         case .actions: "keyboard"
-        case .dev: "square-terminal"
         case .advanced: "wrench"
         case .speed: "gauge"
         case .organizer: "wand-sparkles"
         case .ferry: "send"
+        case .addons: "puzzle"
         case .about: "info"
         }
     }
@@ -50,6 +50,7 @@ enum SettingsPage: CaseIterable {
 @MainActor
 enum SettingsRow {
     case section(String)
+    case sidebarSectionOrder
     case card(title: String, detail: String?, icon: String?, control: SettingsControl)
     /// A card with a list under it (startup pages, folder aliases, rules…): each entry with a
     /// Remove button, the card's own buttons at its right.
@@ -60,6 +61,7 @@ enum SettingsRow {
     var searchText: String {
         switch self {
         case .section: ""
+        case .sidebarSectionOrder: String(localized: "Sidebar sections").lowercased()
         case .card(let title, let detail, _, _): (title + " " + (detail ?? "")).lowercased()
         case .list(let title, let detail, _, _, _, _, _): (title + " " + (detail ?? "")).lowercased()
         case .table(let title, let detail, _, _, _, _, _): (title + " " + (detail ?? "")).lowercased()
@@ -89,7 +91,7 @@ enum SettingsContent {
                     detail: String(localized: "Takes effect when rustyfiles opens again."),
                     icon: "languages",
                     control: .choice(
-                        options: [("system", String(localized: "System")), ("en", "English"), ("tr", "Türkçe")],
+                        options: [("system", String(localized: "System"))] + AppSettings.languages,
                         get: { AppSettings.language },
                         set: { AppSettings.language = $0 })),
                 .card(
@@ -140,6 +142,10 @@ enum SettingsContent {
                     icon: "eye-off",
                     control: .toggle(get: { AppSettings.showHidden }, set: { AppSettings.showHidden = $0 })),
                 .card(
+                    title: String(localized: "Show macOS system files"), detail: String(localized: "Files like .DS_Store and .localized, which macOS keeps for itself; shown only with hidden items."),
+                    icon: "shield",
+                    control: .toggle(get: { AppSettings.showSystemFiles }, set: { AppSettings.showSystemFiles = $0 })),
+                .card(
                     title: String(localized: "Show file extensions"), detail: nil, icon: "file-type",
                     control: .toggle(get: { AppSettings.showExtensions }, set: { AppSettings.showExtensions = $0 })),
                 .card(
@@ -149,8 +155,19 @@ enum SettingsContent {
                     title: String(localized: "Select on hover"), detail: String(localized: "Resting the pointer on an item for a moment selects it."), icon: "mouse-pointer",
                     control: .toggle(get: { AppSettings.selectOnHover }, set: { AppSettings.selectOnHover = $0 })),
                 .card(
+                    title: String(localized: "Show details on hover"), detail: String(localized: "The box with the size, the dates and a picture's dimensions when the pointer rests on an item."), icon: "info",
+                    control: .toggle(get: { AppSettings.hoverDetails }, set: { AppSettings.hoverDetails = $0 })),
+                .card(
                     title: String(localized: "Show thumbnails"), detail: String(localized: "Pictures of the files themselves in the Tiles layout."), icon: "image",
                     control: .toggle(get: { AppSettings.showThumbnails }, set: { AppSettings.showThumbnails = $0 })),
+                .card(
+                    title: String(localized: "Mark videos"), detail: String(localized: "A small play mark on a video's picture in the grid, so it is told from a photo."), icon: "circle-play",
+                    control: .toggle(get: { AppSettings.videoBadge }, set: { AppSettings.videoBadge = $0 })),
+                .card(
+                    title: String(localized: "Name lines in the grid"), detail: String(localized: "How many lines of a long name show under a tile."), icon: "text",
+                    control: .choice(
+                        options: [("2", "2"), ("3", "3"), ("4", "4")],
+                        get: { String(AppSettings.tileNameLines) }, set: { AppSettings.tileNameLines = Int($0) ?? 2 })),
                 .section(String(localized: "Behaviours")),
                 .card(
                     title: String(localized: "Size format"), detail: String(localized: "Binary: 1 KB = 1024 bytes. Decimal: 1 KB = 1000 bytes, as macOS counts."),
@@ -159,6 +176,13 @@ enum SettingsContent {
                         options: [("binary", String(localized: "Binary")), ("decimal", String(localized: "Decimal"))],
                         get: { AppSettings.decimalSizes ? "decimal" : "binary" },
                         set: { AppSettings.decimalSizes = $0 == "decimal" })),
+                .card(
+                    title: String(localized: "Folders in the command palette"),
+                    detail: String(localized: "⌘K also finds the folders you went to before; ⌘P lists only them."), icon: "clock",
+                    control: .toggle(get: { AppSettings.paletteFolderHistory }, set: { AppSettings.paletteFolderHistory = $0 })),
+                .card(
+                    title: String(localized: "Folder history"), detail: nil, icon: "eraser",
+                    control: .buttons([(String(localized: "Clear"), { FolderHistory.clear() })])),
             ] + fileBehaviourRows()
         case .tags:
             return tagRows()
@@ -166,8 +190,6 @@ enum SettingsContent {
             return fileTypeRows()
         case .actions:
             return shortcutRows()
-        case .dev:
-            return devRows()
         case .advanced:
             return advancedRows()
         case .speed:
@@ -176,12 +198,37 @@ enum SettingsContent {
             return organizerRows()
         case .ferry:
             return FerryPage.rows()
+        case .addons:
+            return AddonsPage.rows()
         case .about:
-            let info = Bundle.main.infoDictionary
-            let version = info?["CFBundleShortVersionString"] as? String ?? coreVersion()
             func open(_ s: String) -> () -> Void { { if let u = URL(string: s) { NSWorkspace.shared.open(u) } } }
             return [
-                .card(title: "rustyfiles", detail: String(localized: "A file manager that never freezes. Written in Rust."), icon: "info", control: .value(String(localized: "Version \(version)"))),
+                .card(title: "rustyfiles", detail: String(localized: "A file manager that never freezes. Written in Rust."), icon: "info", control: .value(String(localized: "Version \(Updater.version)"))),
+                .section(String(localized: "Updates")),
+                .card(
+                    title: Updater.summary, detail: nil, icon: "refresh-cw",
+                    control: .buttons(Updater.ready != nil
+                        ? [(String(localized: "Restart to update"), { Updater.restart() })]
+                        : [(String(localized: "Check for updates"), { Updater.check(manual: true) })])),
+                .card(
+                    title: String(localized: "Download updates by themselves"), detail: String(localized: "Looks soon after start and every two hours; a new version installs when rustyfiles restarts."), icon: "download",
+                    control: .toggle(get: { AppSettings.autoUpdate }, set: { AppSettings.autoUpdate = $0 })),
+                .card(
+                    title: String(localized: "Beta versions"), detail: String(localized: "Pre-releases arrive as updates too. A beta installed by hand takes the next betas anyway."), icon: "flask-conical",
+                    control: .toggle(get: { AppSettings.betaUpdates }, set: { AppSettings.betaUpdates = $0 })),
+                .section("GitHub"),
+                .card(
+                    title: String(localized: "Star it on GitHub"), detail: String(localized: "If rustyfiles is useful to you, it helps others find it too."), icon: "star",
+                    control: .buttons([(String(localized: "Star"), { NSWorkspace.shared.open(Support.repo) })])),
+                .card(
+                    title: String(localized: "Buy a coffee for the developer"), detail: String(localized: "I build rustyfiles on my own; every bit of support helps me keep going."), icon: "coffee",
+                    control: .buttons([(String(localized: "Buy me a coffee"), { NSWorkspace.shared.open(Support.donate) })])),
+                .card(
+                    title: String(localized: "Report a bug or suggest something"), detail: nil, icon: "message-square",
+                    control: .buttons([(String(localized: "Open"), { NSWorkspace.shared.open(Support.issues) })])),
+                .card(
+                    title: String(localized: "Release notes"), detail: nil, icon: "scroll-text",
+                    control: .buttons([(String(localized: "Open"), { NSWorkspace.shared.open(Support.releases) })])),
                 .section(String(localized: "Community")),
                 .card(
                     title: String(localized: "Links"), detail: nil, icon: "globe",
@@ -190,6 +237,14 @@ enum SettingsContent {
                         (String(localized: "Website"), open("https://rustyfiles.com")),
                         ("Discord", open("https://discord.gg/K2banZ36zJ")),
                     ])),
+                .section(String(localized: "Open source")),
+                .table(
+                    title: String(localized: "Third-party libraries"), detail: nil, icon: "library",
+                    entries: [
+                        ("Velopack", "MIT", nil), ("UniFFI", "MPL-2.0", nil), ("Lucide icons", "ISC", nil),
+                        ("zip, sevenz-rust2, tar, flate2, zstd, bzip2, lzma-rust2", "MIT / Apache-2.0", nil), ("rayon, serde, chrono", "MIT / Apache-2.0", nil),
+                    ],
+                    empty: "", rowActions: [], buttons: []),
             ]
         }
     }
@@ -246,8 +301,41 @@ extension SettingsContent {
                     options: [("home", String(localized: "Home")), ("current", String(localized: "The current folder"))],
                     get: { AppSettings.newTabOpens }, set: { AppSettings.newTabOpens = $0 })),
             .card(
+                title: String(localized: "Dual pane orientation"), detail: nil, icon: "columns-2",
+                control: .choice(
+                    options: [("side", String(localized: "Side by side")), ("stacked", String(localized: "One above the other"))],
+                    get: { AppSettings.dualStacked ? "stacked" : "side" }, set: { AppSettings.dualStacked = $0 == "stacked" })),
+            .card(
+                title: String(localized: "Dual pane: each pane shows its path"), detail: nil, icon: "columns-2",
+                control: .toggle(get: { AppSettings.dualPanePaths }, set: { AppSettings.dualPanePaths = $0 })),
+            .card(
+                title: String(localized: "Closing the last tab"), detail: nil, icon: "square-x",
+                control: .choice(
+                    options: [("window", String(localized: "Closes the window")), ("home", String(localized: "Keeps the window and shows Home"))],
+                    get: { AppSettings.lastTabClose }, set: { AppSettings.lastTabClose = $0 })),
+            .card(
                 title: String(localized: "Always switch to a newly opened tab"), detail: nil, icon: "arrow-right-left",
                 control: .toggle(get: { AppSettings.switchToNewTab }, set: { AppSettings.switchToNewTab = $0 })),
+            .card(
+                title: String(localized: "Open saved sessions in this window"),
+                detail: String(localized: "A session opened from the tab menu replaces this window's tabs instead of opening a new window (the closed tabs come back with ⇧⌘T)."),
+                icon: "save",
+                control: .toggle(get: { AppSettings.sessionsInThisWindow }, set: { AppSettings.sessionsInThisWindow = $0 })),
+            .card(
+                title: String(localized: "Type in the address bar of a new tab"), detail: String(localized: "⌘T and the + button: type or paste a path at once."), icon: "text-cursor-input",
+                control: .toggle(get: { AppSettings.newTabAddress }, set: { AppSettings.newTabAddress = $0 })),
+            .card(
+                title: String(localized: "The folder's path on tabs"), detail: String(localized: "Tabs show the folder's whole path in smaller text instead of its name; what doesn't fit is cut at the end."), icon: "folder-open",
+                control: .toggle(get: { AppSettings.tabPath }, set: { AppSettings.tabPath = $0 })),
+            .card(
+                title: String(localized: "Close buttons on tabs"), detail: String(localized: "Off, the room goes to the tab's name; a tab closes with a middle click or ⌘W"), icon: "square-x",
+                control: .toggle(get: { AppSettings.tabCloseButtons }, set: { AppSettings.tabCloseButtons = $0 })),
+            .card(
+                title: String(localized: "Terminal button on tabs"), detail: String(localized: "A button on each folder tab that opens a terminal in that folder."), icon: "square-terminal",
+                control: .toggle(get: { AppSettings.tabTerminal }, set: { AppSettings.tabTerminal = $0 })),
+            .card(
+                title: String(localized: "Tabs as wide as their names"), detail: String(localized: "When off, all tabs are equally wide. When on, each tab fits its name, from 72 to 220 pixels."), icon: "move-horizontal",
+                control: .toggle(get: { AppSettings.tabsFitNames }, set: { AppSettings.tabsFitNames = $0 })),
             .card(
                 title: String(localized: "Folders opened from other apps open in a new window"),
                 detail: String(localized: "Off: they open as a tab in the front window."), icon: "app-window",
@@ -291,6 +379,14 @@ extension SettingsContent {
                 title: String(localized: "Double-click empty space to go up"), detail: nil, icon: "arrow-up",
                 control: .toggle(get: { AppSettings.doubleClickEmptyGoesUp }, set: { AppSettings.doubleClickEmptyGoesUp = $0 })),
             .card(
+                title: String(localized: "Rename with a slow second click"), detail: String(localized: "A click on the name of the item already selected starts renaming it, as in Finder."), icon: "text-cursor-input",
+                control: .toggle(get: { AppSettings.slowClickRename }, set: { AppSettings.slowClickRename = $0 })),
+            .card(
+                title: String(localized: "Typing in a folder"), detail: String(localized: "What is typed in the search box filters this folder; Enter searches the subfolders too."), icon: "keyboard",
+                control: .choice(
+                    options: [("select", String(localized: "Selects the item whose name starts with those letters")), ("filter", String(localized: "Filters this folder"))],
+                    get: { AppSettings.typeToFilter ? "filter" : "select" }, set: { AppSettings.typeToFilter = $0 == "filter" })),
+            .card(
                 title: String(localized: "Select the folder you came from when going up"), detail: nil, icon: "corner-left-up",
                 control: .toggle(get: { AppSettings.upSelectsPrevious }, set: { AppSettings.upSelectsPrevious = $0 })),
             .card(
@@ -303,6 +399,16 @@ extension SettingsContent {
                 title: String(localized: "Open archives like folders"), detail: String(localized: "Off: archives open in the app macOS chooses for them."), icon: "archive",
                 control: .toggle(get: { AppSettings.archivesAsFolders }, set: { AppSettings.archivesAsFolders = $0 })),
             .card(
+                title: String(localized: "Compress in one click"), detail: String(localized: "The right-click menu’s Compress makes this format at once; the other formats and “Create archive…” stay below it."), icon: "file-archive",
+                control: .choice(
+                    options: [("menu", String(localized: "Off: only the menu"))] + ArchiveKinds.offered.map { ($0.key, $0.title) },
+                    get: { AppSettings.quickCompress }, set: { AppSettings.quickCompress = $0 })),
+            .card(
+                title: String(localized: "Where archives open"), detail: nil, icon: "folder-open",
+                control: .choice(
+                    options: [("here", String(localized: "In the same tab")), ("tab", String(localized: "In a new tab")), ("window", String(localized: "In a new window"))],
+                    get: { AppSettings.archivesOpenIn }, set: { AppSettings.archivesOpenIn = $0 })),
+            .card(
                 title: String(localized: "Open the folder after extracting"), detail: String(localized: "The new folder opens in a new tab."), icon: "folder-output",
                 control: .toggle(get: { AppSettings.openAfterExtract }, set: { AppSettings.openAfterExtract = $0 })),
             .section(String(localized: "Sizes")),
@@ -310,6 +416,12 @@ extension SettingsContent {
                 title: String(localized: "Calculate folder sizes"), detail: String(localized: "The Size column shows each folder’s total, worked out in the background."),
                 icon: "calculator",
                 control: .toggle(get: { AppSettings.autoFolderSizes }, set: { AppSettings.autoFolderSizes = $0 })),
+            .card(
+                title: String(localized: "At the top of a drive too"), detail: String(localized: "Off, the folders at a drive's top (Macintosh HD, a USB disk) show “Calculate size”: together they are the whole disk."), icon: "hard-drive",
+                control: .toggle(get: { AppSettings.folderSizesAtDriveTop }, set: { AppSettings.folderSizesAtDriveTop = $0 })),
+            .card(
+                title: String(localized: "On network drives too"), detail: String(localized: "Off, folder sizes are calculated on this Mac's drives only, and network shares are left alone"), icon: "network",
+                control: .toggle(get: { AppSettings.folderSizesOnNetwork }, set: { AppSettings.folderSizesOnNetwork = $0 })),
             .card(
                 title: String(localized: "Show the size on disk for folders"), detail: nil, icon: "hard-drive",
                 control: .toggle(get: { AppSettings.folderSizeOnDisk }, set: { AppSettings.folderSizeOnDisk = $0 })),
@@ -400,7 +512,7 @@ final class LiquidSwitch: HoverView {
     override func draw(_ dirtyRect: NSRect) {
         let p = Palette.of(self)
         let track = bounds
-        let off = p.dark ? NSColor(white: 1, alpha: 0.16) : NSColor(white: 0, alpha: 0.16)
+        let off = p.dark ? NSColor(white: 1, alpha: 0.16) : NSColor(white: 0, alpha: 0.20)
         let fill = off.blended(withFraction: progress, of: p.accent) ?? p.accent
         Draw.roundedRect(track, radius: track.height / 2, fill: fill)
         let tw = track.width * 0.58, th = track.height * 0.9
@@ -462,8 +574,15 @@ final class LiquidDropdown: HoverView {
 
     override func draw(_ dirtyRect: NSRect) {
         let p = Palette.of(self)
-        let fill = p.dark ? NSColor(white: 1, alpha: hovered ? 0.15 : 0.10) : NSColor(white: 0, alpha: hovered ? 0.10 : 0.06)
-        Draw.roundedRect(bounds, radius: bounds.height / 2, fill: fill)
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+        let fill = p.dark ? NSColor(white: 1, alpha: hovered ? 0.15 : 0.10) : (hovered ? p.pressed : NSColor(white: 1, alpha: 0.78))
+        fill.setFill()
+        path.fill()
+        if !p.dark {
+            p.border.setStroke()
+            path.stroke()
+        }
         Draw.text(label, in: NSRect(x: 14, y: 0, width: bounds.width - 14 - 8 - 14 - 14, height: bounds.height), font: Metrics.textSm, color: p.text)
         Draw.icon("chevron-down", in: NSRect(x: bounds.width - 14 - 14, y: 0, width: 14, height: bounds.height), size: 14, color: p.textSecondary)
     }
@@ -521,7 +640,7 @@ final class LiquidSlider: HoverView {
         let (lo, hi) = span
         let x = lo + (hi - lo) * CGFloat(value) / 100
         let track = NSRect(x: lo, y: 10, width: hi - lo, height: 4)
-        Draw.roundedRect(track, radius: 2, fill: p.dark ? NSColor(white: 1, alpha: 0.16) : NSColor(white: 0, alpha: 0.14))
+        Draw.roundedRect(track, radius: 2, fill: p.dark ? NSColor(white: 1, alpha: 0.16) : NSColor(white: 0, alpha: 0.18))
         Draw.roundedRect(NSRect(x: lo, y: 10, width: x - lo, height: 4), radius: 2, fill: p.accent)
         let size = dragging ? thumbHeld : thumbRest
         let thumb = NSRect(x: x - size.width / 2, y: 12 - size.height / 2, width: size.width, height: size.height)
@@ -599,7 +718,8 @@ final class PlainButton: HoverView {
         let p = Palette.of(self)
         let r = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: r, xRadius: Metrics.radiusSmall, yRadius: Metrics.radiusSmall)
-        (hovered ? p.pressed : p.hover).setFill()
+        let fill = p.dark ? (hovered ? p.pressed : p.hover) : (hovered ? p.pressed : NSColor(white: 1, alpha: 0.78))
+        fill.setFill()
         path.fill()
         p.border.setStroke()
         path.stroke()
@@ -665,7 +785,7 @@ final class AccentPicker: HoverView {
             default:
                 let selected = value == "" ? current.isEmpty : (!current.isEmpty && !isSwatch)
                 let path = NSBezierPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), xRadius: Metrics.radiusSmall, yRadius: Metrics.radiusSmall)
-                p.hover.setFill()
+                (p.dark ? p.hover : NSColor(white: 1, alpha: 0.78)).setFill()
                 path.fill()
                 (selected ? p.accent : p.border).setStroke()
                 path.stroke()
@@ -708,8 +828,10 @@ final class SettingsCardView: FlippedView {
     var detail: String? { didSet { needsDisplay = true; superview?.superview?.superview?.needsLayout = true } }
     let icon: String?
     let control: NSView?
+    private let drawsBackground: Bool
 
-    init(title: String, detail: String?, icon: String?, control: NSView?) {
+    init(title: String, detail: String?, icon: String?, control: NSView?, drawsBackground: Bool = true) {
+        self.drawsBackground = drawsBackground
         self.title = title
         self.detail = detail
         self.icon = icon
@@ -718,11 +840,26 @@ final class SettingsCardView: FlippedView {
         if let control { addSubview(control) }
     }
 
+    /// A search result: a click outside its control opens its page there (issue 126).
+    var onOpen: (() -> Void)?
+    /// Marked for a moment after a search result was picked for it.
+    var marked = false { didSet { needsDisplay = true } }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let onOpen, event.clickCount == 1 else { return super.mouseUp(with: event) }
+        onOpen()
+    }
+
+    override func resetCursorRects() {
+        if onOpen != nil { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
     private var controlSize: NSSize { control.map { $0.intrinsicContentSize.width > 0 ? $0.intrinsicContentSize : $0.frame.size } ?? .zero }
     private var textX: CGFloat { 16 + (icon != nil ? 18 + 16 : 0) }
+    var minWidth: CGFloat { textX + 120 + 16 + (controlSize.width > 0 ? controlSize.width + 16 : 0) }
     private func textWidth(_ width: CGFloat) -> CGFloat { max(width - textX - 16 - (controlSize.width > 0 ? controlSize.width + 16 : 0), 120) }
 
     private func detailHeight(_ width: CGFloat) -> CGFloat {
@@ -747,12 +884,18 @@ final class SettingsCardView: FlippedView {
 
     override func draw(_ dirtyRect: NSRect) {
         let p = Palette.of(self)
-        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: r, xRadius: Metrics.radius, yRadius: Metrics.radius)
-        p.hover.setFill()
-        path.fill()
-        p.border.setStroke()
-        path.stroke()
+        if drawsBackground {
+            let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+            let path = NSBezierPath(roundedRect: r, xRadius: Metrics.radius, yRadius: Metrics.radius)
+            p.hover.setFill()
+            path.fill()
+            if marked {
+                p.accent.withAlphaComponent(0.18).setFill()
+                path.fill()
+            }
+            (marked ? p.accent : p.border).setStroke()
+            path.stroke()
+        }
         if let icon {
             Draw.icon(icon, in: NSRect(x: 16, y: 0, width: 18, height: bounds.height), size: 18, color: p.text)
         }
@@ -818,6 +961,8 @@ final class ValueLabel: FlippedView {
     override func draw(_ dirtyRect: NSRect) {
         Draw.text(text, in: bounds, font: Metrics.textSm, color: Palette.of(self).textSecondary, align: .right)
     }
+
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
 // MARK: - the page
@@ -848,6 +993,7 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
         scroll.documentView = content
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
         scroll.scrollerStyle = .overlay
         [nav, scroll].forEach(addSubview)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
@@ -863,7 +1009,12 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
     @objc private func settingsChanged(_ note: Notification) {
         // a setting can decide which rows a page has: rebuilt, unless a slider or the colour
         // panel is being dragged
-        if !["surfaceWash", "accent", "listBackground", "listImageVisibility"].contains(AppSettings.changedKey(note)) {
+        let key = AppSettings.changedKey(note)
+        if key == "sidebarSectionOrder" {
+            for (_, view) in rows { (view as? SidebarSectionOrderView)?.reloadOrder() }
+            return
+        }
+        if !["surfaceWash", "accent", "listBackground", "listImageVisibility"].contains(key) {
             let y = scroll.contentView.bounds.origin.y
             rebuild()
             layoutSubtreeIfNeeded()
@@ -948,16 +1099,27 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
         rows.forEach { $0.1.removeFromSuperview() }
         rows = []
         refreshers = []
-        let source: [SettingsRow]
+        var source: [SettingsRow] = []
+        // in a search, which page each result is on (a click there opens it)
+        var pages: [SettingsPage?] = []
         if query.isEmpty {
             source = SettingsContent.rows(page)
+            pages = source.map { _ in nil }
         } else {
-            source = SettingsPage.allCases.flatMap { SettingsContent.rows($0) }.filter { $0.searchText.contains(query) }
+            for pg in SettingsPage.allCases {
+                let found = SettingsContent.rows(pg).filter { $0.searchText.contains(query) }
+                guard !found.isEmpty else { continue }
+                source.append(.section(pg.title))
+                pages.append(nil)
+                source += found
+                pages += found.map { _ in pg }
+            }
         }
-        for row in source {
+        for (row, resultPage) in zip(source, pages) {
             let v: NSView
             switch row {
             case .section(let title): v = SectionHeader(title)
+            case .sidebarSectionOrder: v = SidebarSectionOrderView()
             case .card(let title, let detail, let icon, let control):
                 let card = SettingsCardView(title: title, detail: detail, icon: icon, control: make(control))
                 // a choice with examples says in its card what the chosen one looks like
@@ -966,6 +1128,7 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
                     update()
                     refreshers.append(update)
                 }
+                if let resultPage { card.onOpen = { [weak self] in self?.reveal(title, on: resultPage) } }
                 v = card
             case .list(let title, let detail, let icon, let entries, let empty, let remove, let buttons):
                 v = SettingsListCard(
@@ -986,6 +1149,20 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
             rows.append((.section(""), none))
         }
         needsLayout = true
+    }
+
+    /// A picked search result: its page, scrolled so the setting stands near the top, marked
+    /// for a moment.
+    func reveal(_ title: String, on p: SettingsPage) {
+        window?.makeFirstResponder(nil)
+        show(p)
+        layoutSubtreeIfNeeded()
+        guard let card = rows.lazy.compactMap({ $0.1 as? SettingsCardView }).first(where: { $0.title == title }) else { return }
+        let maxY = max(content.frame.height - scroll.contentSize.height, 0)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: min(max(card.frame.minY - 24, 0), maxY)))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        card.marked = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak card] in card?.marked = false }
     }
 
     private func make(_ c: SettingsControl) -> NSView {
@@ -1021,7 +1198,13 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
 
     private func layoutContent() {
         let avail = scroll.contentSize.width
-        let width = min(avail - 48, 980)
+        let minWidth = rows.reduce(CGFloat(0)) { acc, item in
+            if let card = item.1 as? SettingsCardView { return max(acc, card.minWidth) }
+            if let list = item.1 as? SettingsListCard { return max(acc, list.minWidth) }
+            if let order = item.1 as? SidebarSectionOrderView { return max(acc, order.minWidth) }
+            return acc
+        }
+        let width = max(min(avail - 48, 980), minWidth)
         var y: CGFloat = 20 + titleHeight + 8
         for (_, v) in rows {
             let h: CGFloat
@@ -1029,13 +1212,15 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
                 h = card.height(for: width)
             } else if let list = v as? SettingsListCard {
                 h = list.height(for: width)
+            } else if let order = v as? SidebarSectionOrderView {
+                h = order.height(for: width)
             } else {
                 h = 20 + 20 + 4
             }
             v.frame = NSRect(x: 24, y: y, width: width, height: h)
             y += h + 8
         }
-        content.frame = NSRect(x: 0, y: 0, width: avail, height: max(y + 24, scroll.contentSize.height))
+        content.frame = NSRect(x: 0, y: 0, width: max(avail, width + 48), height: max(y + 24, scroll.contentSize.height))
         content.needsDisplay = true
         pageTitle.stringValue = query.isEmpty ? page.title : String(localized: "Search results")
         if pageTitle.superview == nil { content.addSubview(pageTitle) }
@@ -1051,7 +1236,13 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        search.textColor = Palette.of(self).text
         needsLayout = true
+        func redraw(_ v: NSView) {
+            v.needsDisplay = true
+            v.subviews.forEach(redraw)
+        }
+        redraw(self)
     }
 }
 
@@ -1075,6 +1266,8 @@ final class SectionHeader: FlippedView {
             title, in: NSRect(x: 0, y: 20, width: bounds.width, height: bounds.height - 24),
             font: secondary ? Metrics.textSm : NSFont.systemFont(ofSize: 14, weight: .semibold), color: secondary ? p.textSecondary : p.text)
     }
+
+    override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
 /// The page list: "Settings" (20 semibold), the search box (32, hover fill, border), then the
@@ -1123,11 +1316,13 @@ final class SettingsNavView: HoverView {
             if isSelected && !AppSettings.isGlass {
                 Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.selection)
                 Draw.selectionPill(in: r, accent: p.accent)
+            } else if isSelected && !p.dark {
+                Draw.roundedRect(r, radius: 14, fill: p.tabActive.withAlphaComponent(0.60))
             } else if !isSelected && hot == i {
                 Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.hover)
             }
             Draw.icon(page.icon, in: NSRect(x: r.minX + 12, y: r.minY, width: 16, height: r.height), size: 16, color: isSelected ? p.accent : p.textSecondary)
-            Draw.text(page.title, in: NSRect(x: r.minX + 12 + 16 + 12, y: r.minY, width: r.width - 52, height: r.height), font: Metrics.textSm, color: p.text)
+            Draw.text(page.title, in: NSRect(x: r.minX + 12 + 16 + 12, y: r.minY, width: r.width - 52, height: r.height), font: isSelected ? Metrics.textSmMedium : Metrics.textSm, color: p.text)
             if page.isExperimental {
                 // the "Experimental" pill: px 6, 1 px border, 10 pt secondary
                 let label = String(localized: "Experimental")
@@ -1293,7 +1488,7 @@ final class SettingsListCard: FlippedView {
 
     init(title: String, detail: String?, icon: String?, entries: [(String, String?, NSColor?)], empty: String,
          rowActions: [(String, (Int) -> Void)], control: NSView?) {
-        head = SettingsCardView(title: title, detail: detail, icon: icon, control: control)
+        head = SettingsCardView(title: title, detail: detail, icon: icon, control: control, drawsBackground: false)
         self.entries = entries
         self.empty = empty
         super.init(frame: .zero)
@@ -1328,10 +1523,27 @@ final class SettingsListCard: FlippedView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    var minWidth: CGFloat {
+        let rowMin = rowViews.reduce(CGFloat(0)) { acc, row in
+            let bw = row.2?.intrinsicContentSize.width ?? 0
+            return max(acc, 52 + 120 + 16 + (bw > 0 ? bw + 16 : 0))
+        }
+        return max(head.minWidth, rowMin)
+    }
+
     func height(for width: CGFloat) -> CGFloat { head.height(for: width) + CGFloat(rowViews.count) * Self.rowH + 6 }
+
+    private func applyTextColors() {
+        let p = Palette.of(self)
+        for (t, sub, _) in rowViews {
+            t.textColor = entries.isEmpty ? p.textSecondary : p.text
+            sub?.textColor = p.textSecondary
+        }
+    }
 
     override func layout() {
         super.layout()
+        applyTextColors()
         let hh = head.height(for: bounds.width)
         head.frame = NSRect(x: 0, y: 0, width: bounds.width, height: hh)
         var y = hh
@@ -1350,10 +1562,10 @@ final class SettingsListCard: FlippedView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        // one card: the head draws its own box; the list continues it below with dividers
+        // The header and rows share one outline; draw only separators inside it.
         let p = Palette.of(self)
         let hh = head.height(for: bounds.width)
-        let r = NSRect(x: 0.5, y: hh - 8, width: bounds.width - 1, height: bounds.height - hh + 8 - 0.5)
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: r, xRadius: Metrics.radius, yRadius: Metrics.radius)
         p.hover.setFill()
         path.fill()
@@ -1368,5 +1580,11 @@ final class SettingsListCard: FlippedView {
             c.setFill()
             NSBezierPath(ovalIn: NSRect(x: 26, y: hh + CGFloat(i) * Self.rowH + (Self.rowH - 12) / 2, width: 12, height: 12)).fill()
         }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTextColors()
+        needsDisplay = true
     }
 }
